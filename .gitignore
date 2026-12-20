@@ -1,0 +1,9 @@
+.toolchain/
+.gradle/
+.kotlin/
+build/
+local.properties
+keystore.properties
+*.jks
+dist/
+node_modules/

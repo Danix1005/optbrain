@@ -1,0 +1,81 @@
+// Тестовий сервер, що імітує API Brain: node tools/mock-server.js
+// Логін test, пароль test. Дані вигадані. Дозволяє перевіряти дії без реальних замовлень.
+const http = require('http');
+const pad = n => String(n).padStart(2, '0');
+const day = (shift = 0) => { const d = new Date(Date.now() + shift * 864e5); return d; };
+const dmy = d => `${pad(d.getDate())}.${pad(d.getMonth() + 1)}.${d.getFullYear()}`;
+const ymd = d => `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} 10:15:00`;
+
+const names = ['Ноутбук тестовий 15.6" FHD, 16 ГБ, SSD 512 ГБ', 'Монітор тестовий 27" IPS 100 Гц', 'Миша бездротова тестова',
+  'Клавіатура механічна тестова', 'SSD тестовий 1 ТБ NVMe', 'Маршрутизатор тестовий Wi-Fi 6'];
+const usd = [612.4, 148.9, 11.25, 47.6, 71.3, 39.95];
+const products = Array.from({ length: 120 }, (_, i) => {
+  const k = i % 6, p = usd[k] + Math.floor(i / 6);
+  return { productID: 1000 + i, product_code: 'U' + String(200000 + i).padStart(7, '0'), articul: 'TST-' + (100 + i), name: `${names[k]} #${i + 1}`,
+    brief_description: 'Короткий опис', description: '<p>Повний опис <b>тестового</b> товару.</p>', warranty: '24', is_archive: false,
+    price: i === 5 ? '0.00' : p.toFixed(2), price_uah: i === 5 ? '0.00' : (p * 42).toFixed(2), retail_price_uah: (p * 50).toFixed(2),
+    quantity_package_sale: 0, reservation_limit: 0, non_returnable: i % 4 === 0 ? 1 : 0, categoryID: i % 2 ? 21 : 12,
+    options: [{ name: 'Виробник', value: 'Test' }, { name: 'Гарантія, міс', value: '24' }] };
+});
+const types = { new: 'Чернетка', invoice: 'Рахунок', reserved: 'Бронь', ordered: 'Відвантаження', prepaid: 'Відвантаження по передоплаті', preordered: 'Попереднє замовлення' };
+let nextId = 500000;
+function order(kind, shift, lines, extra = {}) {
+  const items = lines.map(([i, q]) => ({ productID: String(products[i].productID), quantity: String(q), price: products[i].price_uah,
+    actual_price: products[i].price_uah, reservedquantity: kind === 'reserved' ? String(q) : '0', delivery_time: '' }));
+  const amount = items.reduce((s, x) => s + x.quantity * x.price, 0);
+  return { orderID: String(nextId++), kind, date: day(shift), status: kind === 'ordered' ? 'Обробка' : 'Нове', currency: 'UAH',
+    quantity: lines.reduce((s, l) => s + l[1], 0), amount, actual_amount: amount, addressID: '128', targetID: '4',
+    reserveddate: kind === 'reserved' ? dmy(day(1)) : '', reservedquantity: kind === 'reserved' ? lines.reduce((s, l) => s + l[1], 0) : 0,
+    shipingdate: kind === 'ordered' ? dmy(day(shift)) + ' 16:00' : '', accounting: '0', closed: null, items,
+    comments: [{ publication_time: ymd(day(shift)), author: 'Веб-автомат', text: 'Тестовий коментар\n------------------------\n' }], ...extra };
+}
+const kinds = ['new', 'reserved', 'ordered', 'invoice', 'ordered'];
+const orders = Array.from({ length: 70 }, (_, i) => order(kinds[i % 5], -Math.floor(i / 3), [[i % 6 === 5 ? 0 : i % 6, 1 + i % 3], [(i + 7) % 24 || 1, 2]]));
+let cart = [];
+const reportAt = {};
+let sid = 'sid' + Date.now();
+
+http.createServer((req, res) => {
+  let body = '';
+  req.on('data', c => body += c).on('end', () => {
+    const u = new URL(req.url, 'http://x'), q = u.searchParams, f = new URLSearchParams(body);
+    const s = decodeURIComponent(u.pathname).split('/').filter(Boolean);
+    console.log(req.method, u.pathname + u.search, s[0] === 'auth' ? '' : body ? decodeURIComponent(body) : '');
+    const send = o => { res.setHeader('Content-Type', 'application/json'); res.end(JSON.stringify(o)); };
+    const ok = (result, extra) => send({ status: 1, ...(result === undefined ? {} : { result }), ...extra });
+    const err = (c, m = 'mock error') => send({ status: 0, error_code: c, error_message: m });
+    if (s[0] === 'expire') { sid = 'sid' + Date.now(); return ok(1); }
+    if (s[0] === 'auth') return f.get('login') === 'test' && f.get('password') === '098f6bcd4621d373cade4e832627b4f6' ? ok(sid) : err(6);
+    if (s.pop() !== sid) return err(5);
+    const page = list => { const o = +q.get('offset') || 0; return { list: list.slice(o, o + (+q.get('limit') || 100)), count: list.length }; };
+    const find = id => orders.find(o => o.orderID === id);
+    const key = s.join('/');
+    if (key === 'order' && req.method === 'GET') return ok(cart.map(c => { const p = products.find(p => p.productID == c.productID);
+      return { productID: String(p.productID), product_code: p.product_code, articul: p.articul, quantity: String(c.quantity), comment: c.comment, price: p.price, price_uah: p.price_uah }; }));
+    if (key === 'order') { for (const r of JSON.parse(f.get('data'))) { cart = cart.filter(c => c.productID != r.productID); cart.push(r); } return ok('1'); }
+    if (key === 'order/delete') { const d = JSON.parse(f.get('data')).map(r => String(r.productID)); cart = cart.filter(c => !d.includes(String(c.productID))); return ok('1'); }
+    if (key === 'clear_cart') { cart = []; return ok(); }
+    if (key === 'order/put') { if (!cart.length) return err(46);
+      const o = order('new', 0, cart.map(c => [c.productID - 1000, +c.quantity]), { targetID: f.get('targetID'), addressID: f.get('addressID') || '0' });
+      orders.unshift(o); cart = []; return ok({ orderID: +o.orderID }); }
+    if (s[0] === 'order' && s[2]) { const o = find(s[1]); if (!o) return err(47); if (o.closed || o.kind === 'ordered') return err(48);
+      if (s[2] === 'reserve') { o.kind = 'reserved'; o.reserveddate = f.get('reserveddate') || dmy(day(1)); o.reservedquantity = o.quantity; return ok(undefined, { reserveddate: o.reserveddate }); }
+      if (s[2] === 'ship') { o.kind = 'ordered'; o.status = 'Обробка'; o.shipingdate = f.get('shipingdate') || dmy(day()) + ' 18:00'; if (f.get('accounting')) o.accounting = f.get('accounting'); return ok(); }
+      if (s[2] === 'close') { o.closed = '1'; return ok(); } }
+    if (key === 'orders') { const d = x => new Date(x.split('.').reverse().join('-') + 'T00:00:00'); const a = d(q.get('date_start')), b = +d(q.get('date_finish')) + 864e5;
+      return ok(page(orders.filter(o => (!q.get('type') || o.kind === q.get('type')) && (!q.get('orderID') || o.orderID === q.get('orderID')) && o.date >= a && o.date < b)
+        .map(({ kind, date, ...o }) => ({ ...o, type: types[kind], add_time: ymd(date) })))); }
+    if (key === 'categories') return ok([[11, 1, "Комп'ютери"], [21, 1, 'Ноутбуки'], [12, 11, 'Комплектуючі'], [13, 11, 'Монітори']].map(([categoryID, parentID, name]) => ({ categoryID, parentID, realcat: 0, name })));
+    if (s[0] === 'products') { const t = (q.get('search') || '').toLowerCase();
+      return ok(page(products.filter(p => (['1', '11'].includes(s[1]) || p.categoryID == s[1]) && `${p.name} ${p.articul}`.toLowerCase().includes(t)))); }
+    if (s[0] === 'product') { const p = products.find(p => s[1] === 'product_code' ? p.product_code === s[2] : p.productID == s[1]); return p ? ok(p) : err(23); }
+    if (key === 'targets') return ok([['1', 'ПВ Дніпро', 'Самовивіз', 'Дніпро'], ['4', 'Відправка Новою поштою', 'Служба доставки', 'Київ'], ['5', 'Київ, маршрут №1', 'Маршрут', 'Київ']].map(([targetID, name, type, region]) => ({ targetID, name, type, region })));
+    if (key === 'addresses') return ok([{ addressID: 128, name: 'Офіс', address: 'Київ, вул. Тестова, 1', targets: '4,5' }]);
+    if (key === 'contacts') return ok([{ contactID: 15, fullname: 'Тестовий Контакт', position: 'Закупівлі' }]);
+    if (key === 'currencies') return ok([{ currencyID: 1, name: 'грн б/н', value: '42.5' }, { currencyID: 2, name: 'грн нал', value: '42' }]);
+    if (s[0] === 'report') { if (Date.now() - (reportAt[s[1]] || 0) < 3e5) return err(54); reportAt[s[1]] = Date.now();
+      if (q.get('file_type') === 'xls') { res.setHeader('Content-Type', 'application/vnd.ms-excel'); return res.end('mock xls'); }
+      return ok(`<h3>Звіт ${s[1]}</h3><table><tr><th>Дата</th><th>Документ</th><th>Одержувач</th><th>Сума, грн</th></tr>${Array.from({ length: 25 }, (_, i) => `<tr><td>${dmy(day(-i))}</td><td>TTN-${1000 + i}</td><td>Тестовий одержувач</td><td>${(i * 731.5 + 100).toFixed(2)}</td></tr>`).join('')}</table>`); }
+    err(48);
+  });
+}).listen(8099, '127.0.0.1', () => console.log('mock on 8099'));

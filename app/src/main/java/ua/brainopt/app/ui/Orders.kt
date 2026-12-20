@@ -1,0 +1,210 @@
+@file:OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
+
+package ua.brainopt.app.ui
+
+import androidx.compose.foundation.*
+import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.lazy.*
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.outlined.KeyboardArrowRight
+import androidx.compose.material.icons.outlined.*
+import androidx.compose.material3.*
+import androidx.compose.material3.pulltorefresh.PullToRefreshBox
+import androidx.compose.runtime.*
+import androidx.compose.ui.*
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import kotlinx.coroutines.launch
+import ua.brainopt.app.*
+import java.time.LocalDate
+import java.time.LocalDateTime
+import java.time.format.DateTimeFormatter
+
+@Composable
+fun OrdersTab(vm: MainViewModel, s: OrdersState, shipping: Boolean) {
+    LaunchedEffect(s) { if (!s.feed.loaded && !s.feed.loading) vm.loadOrders(s, true) }
+    val list = rememberLazyListState()
+    val scope = rememberCoroutineScope()
+    val reload = { scope.launch { list.scrollToItem(0) }; vm.loadOrders(s, true) }
+    Column(Modifier.fillMaxSize()) {
+        if (!shipping) SearchField(s.query, "Номер замовлення", { s.query = it.filter(Char::isDigit) },
+            reload, { s.query = ""; reload() })
+        val kinds: List<Pair<OrderKind?, String>> =
+            if (shipping) listOf(OrderKind.Reserved to "До відвантаження", OrderKind.Shipped to "Відвантажені", OrderKind.Prepaid to "По передоплаті")
+            else listOf<Pair<OrderKind?, String>>(null to "Усі") + OrderKind.entries.map { it to it.title }
+        Row(Modifier.horizontalScroll(rememberScrollState()).padding(horizontal = 16.dp), Arrangement.spacedBy(8.dp)) {
+            kinds.forEach { (k, title) ->
+                FilterChip(s.kind == k, { s.kind = k; reload() }, { Text(title) })
+            }
+        }
+        PeriodChips(s.period, listOf(7, 30, 90)) { s.period = it; reload() }
+        PullToRefreshBox(s.feed.loading && s.feed.items.isNotEmpty(), { vm.loadOrders(s, true) }, Modifier.weight(1f)) {
+            LazyColumn(Modifier.fillMaxSize(), list, PaddingValues(16.dp, 8.dp, 16.dp, 24.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                if (shipping) item(key = "postal") {
+                    Panel(onClick = { vm.open(Screen.Report(ReportType.Postal)) }) {
+                        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                            Icon(Icons.Outlined.LocalShipping, null, tint = MaterialTheme.colorScheme.primary)
+                            Text("Поштові декларації", Modifier.weight(1f))
+                            Icon(Icons.AutoMirrored.Outlined.KeyboardArrowRight, null)
+                        }
+                    }
+                }
+                if (s.feed.items.isNotEmpty()) item(key = "total") { Muted("Знайдено: ${s.feed.total}") }
+                items(s.feed.items, key = { it.id }) { OrderCard(it) { vm.open(Screen.OrderDetail(it.id)) } }
+                feedTail(s.feed, "Замовлень немає", "Змініть тип або оберіть більший період.",
+                    { vm.loadOrders(s, false) }, { vm.loadOrders(s, true) })
+            }
+        }
+    }
+}
+
+private fun shortDate(raw: String) = runCatching {
+    LocalDateTime.parse(raw, DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss")).format(DateTimeFormatter.ofPattern("dd.MM.yyyy HH:mm"))
+}.getOrDefault(raw)
+
+@Composable
+private fun OrderCard(o: Order, onClick: () -> Unit) = Panel(onClick = onClick) {
+    Row(verticalAlignment = Alignment.CenterVertically) {
+        Heading("№ ${o.id}", Modifier.weight(1f))
+        Heading(money(o.amount, o.currency))
+    }
+    Muted("${shortDate(o.added)} · ${o.quantity} шт.", Modifier.padding(top = 2.dp, bottom = 8.dp))
+    OrderTags(o)
+    if (o.kind == OrderKind.Reserved && o.reservedDate.isNotBlank()) Muted("Бронь до ${o.reservedDate}", Modifier.padding(top = 8.dp))
+    if (o.kind == OrderKind.Shipped && o.shippingDate.isNotBlank()) Muted("Відвантаження ${o.shippingDate}", Modifier.padding(top = 8.dp))
+}
+
+@Composable
+private fun OrderTags(o: Order) = FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+    Tag(o.type, warm = o.kind == OrderKind.Reserved, strong = o.kind == OrderKind.Shipped || o.kind == OrderKind.Prepaid)
+    if (o.status.isNotBlank()) Tag(o.status)
+    if (o.closed) Tag("Закрито")
+}
+
+private enum class OrderDialog { Reserve, Ship, Close }
+
+@Composable
+fun OrderDetailScreen(vm: MainViewModel, id: String) {
+    LaunchedEffect(id) { vm.loadOrder(id) }
+    val o = vm.known[id]
+    var dialog by remember { mutableStateOf<OrderDialog?>(null) }
+    SubScreen("Замовлення № $id", vm::back, bottom = {
+        if (o != null && o.canShip) BottomActions {
+            OutlinedButton({ dialog = OrderDialog.Reserve }, Modifier.weight(1f), enabled = !vm.busy) {
+                Text(if (o.kind == OrderKind.Reserved) "Подовжити бронь" else "Забронювати", maxLines = 1, overflow = TextOverflow.Ellipsis)
+            }
+            Button({ dialog = OrderDialog.Ship }, Modifier.weight(1f), enabled = !vm.busy) { Text("Відвантажити", maxLines = 1) }
+        }
+    }) { pad ->
+        if (o == null) {
+            Box(Modifier.padding(pad)) { Loading() }
+        } else {
+            OrderBody(vm, o, pad) { dialog = OrderDialog.Close }
+            when (dialog) {
+                OrderDialog.Reserve -> ReserveDialog({ dialog = null }) { vm.reserve(o, it) }
+                OrderDialog.Ship -> ShipDialog(o, { dialog = null }) { date, acc -> vm.ship(o, date, acc) }
+                OrderDialog.Close -> Confirm("Закрити замовлення № ${o.id}?",
+                    "Замовлення на ${money(o.amount, o.currency)} буде закрито. Відкрити його знову з додатка не можна.", "Закрити замовлення",
+                    { dialog = null }) { vm.close(o) }
+                null -> Unit
+            }
+        }
+    }
+}
+
+@Composable
+private fun OrderBody(vm: MainViewModel, o: Order, pad: PaddingValues, onClose: () -> Unit) {
+    val comments = o.comments.filter { it.text.isNotBlank() }
+    LazyColumn(Modifier.padding(pad).fillMaxSize(), contentPadding = PaddingValues(16.dp, 8.dp, 16.dp, 24.dp),
+        verticalArrangement = Arrangement.spacedBy(12.dp)) {
+        item {
+            Panel {
+                Text(money(o.amount, o.currency), style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.SemiBold)
+                Spacer(Modifier.height(8.dp)); OrderTags(o); Spacer(Modifier.height(8.dp))
+                Fact("Створено", shortDate(o.added))
+                Fact("Бронь до", o.reservedDate)
+                if (o.reservedQuantity > 0) Fact("Заброньовано", "${o.reservedQuantity} з ${o.quantity} шт.")
+                Fact("Відвантаження", o.shippingDate)
+                val target = vm.dirs?.targets?.firstOrNull { it.id == o.targetId }
+                Fact("Доставка", target?.let { listOf(it.name, it.region).filter(String::isNotBlank).joinToString(", ") }.orEmpty())
+                Fact("Адреса", vm.dirs?.addresses?.firstOrNull { it.id == o.addressId }?.address.orEmpty())
+                Fact("Бухоблік", if (o.accounting) "Так" else "Ні")
+            }
+        }
+        item { Heading("Товари: ${o.items.size}", Modifier.padding(top = 4.dp)) }
+        items(o.items) { i ->
+            val ref = vm.names[i.productId]
+            Panel(onClick = { vm.open(Screen.ProductDetail(i.productId)) }) {
+                Text(ref?.name ?: "Товар ${i.productId}", maxLines = 3, overflow = TextOverflow.Ellipsis)
+                if (ref != null) Muted(ref.code)
+                Row(Modifier.padding(top = 6.dp)) {
+                    Muted("${i.quantity} × ${money(i.price, o.currency)}", Modifier.weight(1f))
+                    Text(money(i.price * i.quantity.toBigDecimal(), o.currency), fontWeight = FontWeight.SemiBold)
+                }
+                if (i.reserved > 0) Muted("У броні ${i.reserved} шт.")
+            }
+        }
+        if (comments.isNotEmpty()) {
+            item { Heading("Коментарі", Modifier.padding(top = 4.dp)) }
+            items(comments) { c ->
+                Panel { Text(c.text); Muted("${c.author}, ${shortDate(c.time)}", Modifier.padding(top = 6.dp)) }
+            }
+        }
+        if (o.canClose) item {
+            TextButton(onClose, Modifier.fillMaxWidth(), enabled = !vm.busy,
+                colors = ButtonDefaults.textButtonColors(contentColor = MaterialTheme.colorScheme.error)) { Text("Закрити замовлення") }
+        }
+    }
+}
+
+@Composable
+private fun DateButton(text: String, onClick: () -> Unit) = OutlinedButton(onClick) {
+    Icon(Icons.Outlined.DateRange, null); Spacer(Modifier.width(8.dp)); Text(text)
+}
+
+@Composable
+private fun ReserveDialog(onDismiss: () -> Unit, onConfirm: (LocalDate) -> Unit) {
+    var date by remember { mutableStateOf(LocalDate.now().plusDays(1)) }
+    var picking by remember { mutableStateOf(false) }
+    AlertDialog(onDismiss, { TextButton({ onDismiss(); onConfirm(date) }) { Text("Забронювати") } },
+        dismissButton = { TextButton(onDismiss) { Text("Скасувати") } },
+        title = { Text("Забронювати товар") },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                DateButton("До ${date.format(apiDate)}") { picking = true }
+                Muted("Деякі товари Brain бронює лише на поточний день. Фактичну дату покажемо після бронювання.")
+            }
+        })
+    if (picking) DateDialog(date, { picking = false }) { date = it; picking = false }
+}
+
+@Composable
+private fun ShipDialog(o: Order, onDismiss: () -> Unit, onConfirm: (String?, Boolean?) -> Unit) {
+    var custom by remember { mutableStateOf(false) }
+    var date by remember { mutableStateOf(LocalDate.now().plusDays(1)) }
+    val time = rememberTimePickerState(12, 0, true)
+    var picking by remember { mutableStateOf(false) }
+    var accounting by remember { mutableStateOf(o.accounting) }
+    AlertDialog(onDismiss, {
+        TextButton({
+            onDismiss()
+            onConfirm(if (custom) "${date.format(apiDate)} %02d:%02d".format(time.hour, time.minute) else null,
+                accounting.takeIf { it != o.accounting })
+        }) { Text("Відвантажити") }
+    }, dismissButton = { TextButton(onDismiss) { Text("Скасувати") } },
+        title = { Text("Відвантажити № ${o.id}?") },
+        text = {
+            Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                Text("${o.quantity} шт. на ${money(o.amount, o.currency)}")
+                SwitchRow("Потрібен бухоблік", accounting) { accounting = it }
+                SwitchRow("Вказати дату й час", custom) { custom = it }
+                if (custom) {
+                    DateButton(date.format(apiDate)) { picking = true }
+                    TimeInput(time)
+                } else Muted(if (o.shippingDate.isBlank()) "Час відвантаження визначить Brain." else "Зараз заплановано: ${o.shippingDate}.")
+            }
+        })
+    if (picking) DateDialog(date, { picking = false }) { date = it; picking = false }
+}

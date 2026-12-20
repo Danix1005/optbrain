@@ -1,0 +1,159 @@
+package ua.brainopt.app
+
+import org.json.JSONArray
+import org.json.JSONObject
+import java.math.BigDecimal
+import java.math.RoundingMode
+import java.text.DecimalFormat
+import java.text.DecimalFormatSymbols
+
+// API віддає числа то рядками, то числами, тому все читаємо через ці помічники.
+fun JSONObject.str(key: String): String = if (isNull(key)) "" else opt(key)?.toString().orEmpty()
+fun JSONObject.int(key: String): Int = dec(key).toInt()
+fun JSONObject.dec(key: String): BigDecimal = str(key).trim().toBigDecimalOrNull() ?: BigDecimal.ZERO
+fun JSONObject.flag(key: String): Boolean = str(key).let { it == "1" || it == "true" }
+fun JSONArray.objects(): List<JSONObject> = (0 until length()).mapNotNull { optJSONObject(it) }
+
+private val moneyFormat = DecimalFormat("#,##0.00", DecimalFormatSymbols().apply {
+    groupingSeparator = '\u00A0'; decimalSeparator = ','
+})
+
+fun money(value: BigDecimal, currency: String): String {
+    val n = synchronized(moneyFormat) { moneyFormat.format(value.setScale(2, RoundingMode.HALF_UP)) }
+    return when (currency.uppercase()) { "UAH" -> "$n ₴"; "USD" -> "$n $"; else -> "$n $currency" }
+}
+
+enum class OrderKind(val api: String, val title: String, val names: List<String>) {
+    Draft("new", "Чернетки", listOf("чернетка", "черновик")),
+    Invoice("invoice", "Рахунки", listOf("рахунок", "счет", "счёт")),
+    Reserved("reserved", "Бронь", listOf("бронь", "резерв")),
+    Shipped("ordered", "Відвантаження", listOf("відвантаження", "отгрузка")),
+    Prepaid("prepaid", "По передоплаті", listOf("відвантаження по передоплаті", "отгрузка по предоплате")),
+    Preorder("preordered", "Попередні", listOf("попереднє замовлення", "предварительный заказ"));
+
+    companion object {
+        fun of(raw: String): OrderKind? {
+            val s = raw.trim().lowercase()
+            return entries.firstOrNull { s == it.api || s in it.names }
+                ?: if (s == "quotation") Invoice else null
+        }
+    }
+}
+
+data class OrderItem(
+    val productId: String, val quantity: Int, val price: BigDecimal, val reserved: Int, val deliveryTime: String,
+)
+
+data class OrderComment(val time: String, val author: String, val text: String)
+
+data class Order(
+    val id: String, val type: String, val status: String, val currency: String, val quantity: Int,
+    val amount: BigDecimal, val reservedDate: String, val reservedQuantity: Int, val shippingDate: String,
+    val accounting: Boolean, val closed: Boolean, val targetId: String, val addressId: String,
+    val added: String, val items: List<OrderItem>, val comments: List<OrderComment>,
+) {
+    val kind get() = OrderKind.of(type)
+    private val shipped get() = kind == OrderKind.Shipped || kind == OrderKind.Prepaid
+    val canReserve get() = !closed && !shipped
+    val canShip get() = !closed && !shipped
+    val canClose get() = !closed && !shipped
+
+    companion object {
+        fun parse(o: JSONObject) = Order(
+            id = o.str("orderID"), type = o.str("type"), status = o.str("status"), currency = o.str("currency"),
+            quantity = o.int("quantity"),
+            amount = o.dec("actual_amount").takeIf { it.signum() != 0 } ?: o.dec("amount"),
+            reservedDate = o.str("reserveddate"), reservedQuantity = o.int("reservedquantity"),
+            shippingDate = o.str("shipingdate"), accounting = o.flag("accounting"),
+            closed = o.str("closed").let { it.isNotBlank() && it != "0" && it != "false" },
+            targetId = o.str("targetID"), addressId = o.str("addressID"), added = o.str("add_time"),
+            items = o.optJSONArray("items")?.objects().orEmpty().map {
+                OrderItem(
+                    it.str("productID"), it.int("quantity"),
+                    it.dec("actual_price").takeIf { p -> p.signum() != 0 } ?: it.dec("price"),
+                    it.int("reservedquantity"), it.str("delivery_time"),
+                )
+            },
+            comments = o.optJSONArray("comments")?.objects().orEmpty().map {
+                OrderComment(it.str("publication_time"), it.str("author"), it.str("text").replace(Regex("-{5,}"), "").trim())
+            },
+        )
+    }
+}
+
+data class OrderPage(val list: List<Order>, val total: Int)
+
+data class Product(
+    val id: String, val code: String, val articul: String, val name: String, val brief: String,
+    val description: String, val price: BigDecimal, val priceUah: BigDecimal, val retailUah: BigDecimal,
+    val warranty: String, val image: String, val largeImage: String, val archive: Boolean,
+    val nonReturnable: Boolean, val packSize: Int, val available: Int?, val options: List<Pair<String, String>>,
+) {
+    val buyable get() = price.signum() > 0 || priceUah.signum() > 0
+
+    companion object {
+        fun parse(o: JSONObject): Product {
+            val stock = o.optJSONObject("available")?.let { a -> a.keys().asSequence().sumOf { a.int(it) } }
+            return Product(
+                id = o.str("productID"), code = o.str("product_code"), articul = o.str("articul"),
+                name = o.str("name"), brief = o.str("brief_description"), description = o.str("description"),
+                price = o.dec("price"), priceUah = o.dec("price_uah"),
+                retailUah = o.dec("retail_price_uah").takeIf { it.signum() > 0 } ?: o.dec("recommendable_price"),
+                warranty = o.str("warranty"), image = o.str("medium_image"), largeImage = o.str("large_image"),
+                archive = o.flag("is_archive"), nonReturnable = o.flag("non_returnable"),
+                packSize = o.int("quantity_package_sale"), available = stock,
+                options = o.optJSONArray("options")?.objects().orEmpty().map { it.str("name") to it.str("value") }
+                    .filter { it.second.isNotBlank() },
+            )
+        }
+    }
+}
+
+data class ProductPage(val list: List<Product>, val total: Int)
+
+/** Мінімум про товар, щоб показати назву там, де API повертає лише ідентифікатор. */
+data class ProductRef(val id: String, val code: String, val name: String)
+
+data class CartItem(
+    val productId: String, val code: String, val articul: String, val quantity: Int,
+    val price: BigDecimal, val priceUah: BigDecimal, val comment: String,
+) {
+    val blocked get() = price.signum() == 0 && priceUah.signum() == 0
+}
+
+data class Category(val id: String, val parent: String, val real: String, val name: String) {
+    /** Віртуальна категорія показує товари тієї, на яку посилається realcat. */
+    val productsId get() = if (real.isNotBlank() && real != "0") real else id
+}
+
+data class Target(val id: String, val name: String, val type: String, val region: String)
+data class Address(val id: String, val name: String, val address: String, val targets: List<String>)
+data class Contact(val id: String, val name: String, val position: String)
+data class Currency(val name: String, val value: String)
+
+enum class ReportType(val api: String, val title: String, val group: String) {
+    ShipBalanceShort("shipment_balance_short", "Залишки по відвантаженнях (короткий)", "Відвантаження"),
+    ShipBalance("shipment_balance", "Залишки по відвантаженнях (повний)", "Відвантаження"),
+    Postal("postal_declarations", "Поштові декларації", "Відвантаження"),
+    Reserves("reserves", "Резерви", "Відвантаження"),
+    Logistics("order_report_logistics", "Замовлення (логістика)", "Відвантаження"),
+    PaymentSchedule("payment_shedule", "Платіжний календар", "Розрахунки"),
+    ClientCard("client_card", "Картка клієнта", "Розрахунки"),
+    Payments("payments", "Безготівкові платежі", "Розрахунки"),
+    Bonuses("bonuses", "Бонуси", "Розрахунки"),
+    Warranty("warranty_list", "Гарантійна відомість", "Гарантія та брак"),
+    Rejects("rejects_report", "Брак товару", "Гарантія та брак"),
+    RejectMoves("rejects_movements", "Рух браку", "Гарантія та брак"),
+    Serials("serial_numbers_by_dealer", "Серійні номери", "Гарантія та брак"),
+    B2b("b2bsales", "B2B продажі", "Продажі"),
+    Lenovo("lenovo_sales", "Продажі Lenovo", "Продажі"),
+    ComSales("commission_sales", "Комісійні продажі (повний)", "Комісія"),
+    ComProcessing("commission_sales_processing", "Комісійні продажі (у роботі)", "Комісія"),
+    ComBalance("shipment_balance_commission", "Залишки з відвантажень", "Комісія"),
+    ComCard("client_card_commission", "Картка клієнта", "Комісія"),
+    ComPayments("payments_commission", "Безготівкові платежі", "Комісія"),
+    ComWarranty("warranty_list_commission", "Гарантійна відомість", "Комісія"),
+    ComRejects("rejects_report_commission", "Брак", "Комісія"),
+    ComReturns("com_returns", "Незакриті повернення", "Комісія"),
+    ComDocs("unclosed_com_docs", "Незакриті документи", "Комісія"),
+}

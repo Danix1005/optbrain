@@ -1,0 +1,271 @@
+package ua.brainopt.app
+
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
+import okhttp3.ConnectionPool
+import okhttp3.FormBody
+import okhttp3.HttpUrl
+import okhttp3.HttpUrl.Companion.toHttpUrl
+import okhttp3.OkHttpClient
+import okhttp3.Request
+import org.json.JSONArray
+import org.json.JSONException
+import org.json.JSONObject
+import java.io.IOException
+import java.security.MessageDigest
+import java.util.concurrent.TimeUnit
+
+class ApiException(val code: Int, message: String) : Exception(message)
+
+/** Запит на зміну пішов, але відповіді немає: невідомо, чи сервер його виконав. */
+class UnknownOutcomeException : Exception(
+    "Відповідь від Brain не надійшла. Дія могла виконатися: перевірте список замовлень, перш ніж повторювати."
+)
+
+data class Credentials(val login: String, val passwordMd5: String)
+
+fun md5(s: String): String =
+    MessageDigest.getInstance("MD5").digest(s.toByteArray()).joinToString("") { "%02x".format(it) }
+
+class BrainApi(
+    baseUrl: String,
+    private val minGapMs: Long = 360, // ліміт API: 3 запити на секунду
+    private val credentials: () -> Credentials?,
+) {
+    private val base: HttpUrl = baseUrl.toHttpUrl()
+    private val reads = OkHttpClient.Builder()
+        .connectTimeout(15, TimeUnit.SECONDS).readTimeout(60, TimeUnit.SECONDS).build()
+
+    // Зміни не можна повторювати автоматично, інакше можливі дублі замовлень. Тому нове з'єднання
+    // на кожен запит і вимкнений повтор на рівні OkHttp.
+    private val writes = reads.newBuilder().retryOnConnectionFailure(false)
+        .connectionPool(ConnectionPool(0, 1, TimeUnit.SECONDS)).build()
+
+    private val gate = Mutex()
+    private val authLock = Mutex()
+    private var lastCall = 0L
+    @Volatile private var sid: String? = null
+
+    private class Raw(val bytes: ByteArray, val code: Int)
+
+    private suspend fun send(url: HttpUrl, form: Map<String, String>?): Raw {
+        repeat(3) { attempt ->
+            gate.withLock {
+                val wait = lastCall + minGapMs - System.nanoTime() / 1_000_000
+                if (wait > 0) delay(wait)
+                lastCall = System.nanoTime() / 1_000_000
+            }
+            val raw = withContext(Dispatchers.IO) {
+                val req = Request.Builder().url(url).apply {
+                    if (form != null) post(FormBody.Builder().apply { form.forEach { (k, v) -> add(k, v) } }.build())
+                }.build()
+                (if (form != null) writes else reads).newCall(req).execute().use { Raw(it.body!!.bytes(), it.code) }
+            }
+            // 429 означає, що сервер відхилив запит до виконання, тож повтор безпечний.
+            if (raw.code != 429 || attempt == 2) return raw
+            delay(1200L * (attempt + 1))
+        }
+        error("unreachable")
+    }
+
+    private fun parse(raw: Raw): JSONObject {
+        val json = try {
+            JSONObject(raw.bytes.toString(Charsets.UTF_8))
+        } catch (e: JSONException) {
+            throw ApiException(-1, "Сервер Brain повернув незрозумілу відповідь (HTTP ${raw.code})")
+        }
+        if (json.str("status") != "1") {
+            val code = json.int("error_code")
+            throw ApiException(code, errorText(code, json.str("error_message")))
+        }
+        return json
+    }
+
+    suspend fun login(c: Credentials): String {
+        val url = base.newBuilder().addPathSegment("auth").build()
+        return parse(send(url, mapOf("login" to c.login, "password" to c.passwordMd5))).str("result").also { sid = it }
+    }
+
+    fun forgetSession() { sid = null }
+
+    suspend fun logout() {
+        val s = sid ?: return
+        sid = null
+        runCatching { send(url("logout", s), emptyMap()) }
+    }
+
+    private suspend fun session(stale: String?): String = authLock.withLock {
+        sid?.takeIf { it != stale } ?: login(credentials() ?: throw ApiException(6, "Увійдіть у систему"))
+    }
+
+    private fun url(path: String, sid: String, query: Map<String, String> = emptyMap()) = base.newBuilder()
+        .addPathSegments(path).addPathSegment(sid)
+        .apply { query.forEach { (k, v) -> addQueryParameter(k, v) } }.build()
+
+    private suspend fun raw(path: String, query: Map<String, String>, form: Map<String, String>?): Pair<Raw, JSONObject?> {
+        var s = session(null)
+        repeat(2) { attempt ->
+            val raw = try {
+                send(url(path, s, query), form)
+            } catch (e: IOException) {
+                // Якщо з'єднання взагалі не встановилось, запит точно не виконано.
+                val neverSent = e is java.net.UnknownHostException || e is java.net.ConnectException ||
+                    e is javax.net.ssl.SSLHandshakeException
+                if (form != null && !neverSent) throw UnknownOutcomeException()
+                throw e
+            }
+            // Файл звіту приходить не як JSON.
+            if (raw.bytes.firstOrNull { it > 32 } != '{'.code.toByte() && raw.code == 200 && raw.bytes.isNotEmpty())
+                return raw to null
+            try {
+                return raw to parse(raw)
+            } catch (e: ApiException) {
+                // Помилки сесії 3, 4, 5 приходять до виконання дії, тому після входу повторюємо один раз.
+                if (e.code !in 3..5 || attempt == 1) throw e
+                s = session(stale = s)
+            }
+        }
+        error("unreachable")
+    }
+
+    private suspend fun get(path: String, query: Map<String, String> = emptyMap()): JSONObject =
+        raw(path, query, null).let { (r, j) -> j ?: parse(r) }
+
+    private suspend fun post(path: String, form: Map<String, String> = emptyMap()): JSONObject =
+        raw(path, emptyMap(), form).let { (r, j) -> j ?: parse(r) }
+
+    private fun JSONObject.rows() = optJSONArray("result")?.objects().orEmpty()
+
+    // Замовлення
+
+    suspend fun orders(type: String?, from: String, to: String, limit: Int, offset: Int, orderId: String? = null): OrderPage {
+        val q = buildMap {
+            type?.let { put("type", it) }
+            put("date_start", from); put("date_finish", to)
+            put("limit", "$limit"); put("offset", "$offset")
+            orderId?.let { put("orderID", it) }
+        }
+        val r = get("orders", q).optJSONObject("result") ?: return OrderPage(emptyList(), 0)
+        return OrderPage(r.optJSONArray("list")?.objects().orEmpty().map(Order::parse), r.int("count"))
+    }
+
+    suspend fun reserve(orderId: String, date: String?): String =
+        post("order/$orderId/reserve", listOfNotNull(date?.let { "reserveddate" to it }).toMap()).str("reserveddate")
+
+    suspend fun ship(orderId: String, dateTime: String?, accounting: Boolean?) {
+        post("order/$orderId/ship", buildMap {
+            dateTime?.let { put("shipingdate", it) }
+            accounting?.let { put("accounting", if (it) "1" else "0") }
+        })
+    }
+
+    suspend fun close(orderId: String) { post("order/$orderId/close") }
+
+    // Кошик
+
+    suspend fun cart(): List<CartItem> = get("order").rows().map {
+        CartItem(it.str("productID"), it.str("product_code"), it.str("articul"), it.int("quantity"),
+            it.dec("price"), it.dec("price_uah"), it.str("comment"))
+    }
+
+    /** Кількість абсолютна: наявний у кошику товар оновлюється, а не додається. */
+    suspend fun setCart(productId: String, quantity: Int, comment: String) {
+        val row = JSONObject().put("productID", productId).put("quantity", "$quantity").put("comment", comment)
+        post("order", mapOf("data" to JSONArray().put(row).toString()))
+    }
+
+    suspend fun removeFromCart(productId: String) {
+        post("order/delete", mapOf("data" to JSONArray().put(JSONObject().put("productID", productId)).toString()))
+    }
+
+    suspend fun clearCart() { get("clear_cart") }
+
+    suspend fun putOrder(currency: String, targetId: String, addressId: String?, contactId: String?, comment: String): String =
+        post("order/put", buildMap {
+            put("currency", currency); put("targetID", targetId)
+            addressId?.let { put("addressID", it) }
+            contactId?.let { put("contactID", it) }
+            if (comment.isNotBlank()) put("comment", comment)
+        }).optJSONObject("result")?.str("orderID").orEmpty()
+
+    // Каталог і довідники
+
+    suspend fun categories() = get("categories").rows()
+        .map { Category(it.str("categoryID"), it.str("parentID"), it.str("realcat"), it.str("name")) }
+
+    suspend fun products(categoryId: String, search: String, limit: Int, offset: Int): ProductPage {
+        val q = buildMap {
+            if (search.isNotBlank()) put("search", search)
+            put("limit", "$limit"); put("offset", "$offset")
+        }
+        val r = get("products/$categoryId", q).optJSONObject("result") ?: return ProductPage(emptyList(), 0)
+        return ProductPage(r.optJSONArray("list")?.objects().orEmpty().map(Product::parse), r.int("count"))
+    }
+
+    private suspend fun one(path: String): Product =
+        Product.parse(get(path).optJSONObject("result") ?: throw ApiException(23, errorText(23, "")))
+
+    suspend fun product(id: String) = one("product/$id")
+    suspend fun productByCode(code: String) = one("product/product_code/$code")
+
+    suspend fun targets() = get("targets").rows()
+        .map { Target(it.str("targetID"), it.str("name"), it.str("type"), it.str("region")) }
+
+    suspend fun addresses() = get("addresses").rows().map {
+        Address(it.str("addressID"), it.str("name"), it.str("address"),
+            it.str("targets").split(",").map(String::trim).filter(String::isNotEmpty))
+    }
+
+    suspend fun contacts() = get("contacts").rows()
+        .map { Contact(it.str("contactID"), it.str("fullname"), it.str("position")) }
+
+    suspend fun currencies() = get("currencies").rows().map { Currency(it.str("name"), it.str("value")) }
+
+    // Звіти
+
+    suspend fun reportHtml(type: ReportType, from: String, to: String): String {
+        val (raw, json) = raw("report/${type.api}", mapOf("date_from" to from, "date_to" to to, "file_type" to "html"), null)
+        return json?.str("result") ?: raw.bytes.toString(Charsets.UTF_8)
+    }
+
+    suspend fun reportXls(type: ReportType, from: String, to: String): ByteArray {
+        val (raw, json) = raw("report/${type.api}", mapOf("date_from" to from, "date_to" to to, "file_type" to "xls"), null)
+        if (json != null || raw.bytes.isEmpty()) throw ApiException(37, errorText(37, ""))
+        return raw.bytes
+    }
+
+    companion object {
+        fun errorText(code: Int, original: String): String = when (code) {
+            6, 58 -> "Неправильний логін або пароль"
+            7 -> "Користувача заблоковано"
+            23, 53 -> "Товар не знайдено або він недоступний"
+            34 -> "Недостатньо прав. Потрібен обліковий запис зі статусом «Адміністратор»."
+            35, 50 -> "Неправильна дата"
+            36 -> "Завеликий період. Для звітів максимум 92 дні."
+            37 -> "Brain не зміг сформувати дані"
+            42 -> "Для цього способу доставки потрібно вказати адресу"
+            43 -> "Неправильна адреса доставки"
+            44 -> "Ця адреса не підходить для обраного способу доставки"
+            45 -> "На сервері Brain виникла помилка. Зверніться до менеджера."
+            46 -> "Кошик порожній"
+            47, 66 -> "Замовлення не знайдено"
+            48 -> "Операція недоступна для цього замовлення"
+            49 -> "Вкажіть дату відвантаження"
+            52 -> "Тип замовлення не дозволяє цю дію"
+            54 -> "Brain дозволяє запитувати один тип звіту раз на 5 хвилин. Спробуйте пізніше."
+            72 -> "Перевищено максимальну кількість товарів"
+            115 -> "Забагато запитів. Спробуйте за кілька секунд."
+            else -> original.ifBlank { "Помилка Brain" } + " (код $code)"
+        }
+    }
+}
+
+fun Throwable.userText(): String = when (this) {
+    is ApiException, is UnknownOutcomeException -> message.orEmpty()
+    is java.net.SocketTimeoutException -> "Brain не відповідає. Спробуйте ще раз."
+    is IOException -> "Немає зв'язку з Brain. Перевірте інтернет."
+    else -> "Помилка: ${message ?: javaClass.simpleName}"
+}
