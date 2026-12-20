@@ -5,8 +5,10 @@
 # 3. .\tools\publish-release.ps1 -Notes "Що змінилось"
 param([Parameter(Mandatory = $true)][string]$Notes)
 
-$ErrorActionPreference = "Stop"
-Set-Location (Split-Path $PSScriptRoot)
+# Не "Stop": Windows PowerShell 5.1 тоді вважає помилкою будь-який вивід git і gradle у stderr.
+# Тому кожну програму перевіряємо за кодом завершення.
+$ErrorActionPreference = "Continue"
+Set-Location (Split-Path $PSScriptRoot) -ErrorAction Stop
 
 function Read-Prop($name) {
     $line = Get-Content gradle.properties | Where-Object { $_ -match "^$name=" } | Select-Object -First 1
@@ -30,7 +32,7 @@ if ($LASTEXITCODE -ne 0) { throw "Збірка або тести не пройш
 
 New-Item -ItemType Directory -Force dist | Out-Null
 $apk = "dist\OptZamovlennya-$version.apk"
-Copy-Item app\build\outputs\apk\release\app-release.apk $apk -Force
+Copy-Item app\build\outputs\apk\release\app-release.apk $apk -Force -ErrorAction Stop
 
 git push origin HEAD
 if ($LASTEXITCODE -ne 0) { throw "Не вдалося надіслати коміт на GitHub" }
