@@ -139,6 +139,8 @@ private fun LoginScreen(vm: MainViewModel) {
         vm.loginError?.let { Text(it, color = MaterialTheme.colorScheme.error) }
         Button({ vm.signIn(user, pass) }, Modifier.fillMaxWidth().height(50.dp), enabled = ready) { Text(if (vm.busy) "Входимо…" else "Увійти") }
         Muted("Неофіційний додаток. Дані входу зберігаються зашифрованими лише на цьому телефоні й передаються тільки серверу Brain.")
+        // Оновитися можна й без входу: на випадок, якщо стара версія вже не може увійти.
+        if (vm.update != null) UpdatePanel(vm)
     }
 }
 
