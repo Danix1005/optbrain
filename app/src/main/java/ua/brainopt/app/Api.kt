@@ -268,7 +268,7 @@ class BrainApi(
 }
 
 fun Throwable.userText(): String = when (this) {
-    is ApiException, is UnknownOutcomeException -> message.orEmpty()
+    is ApiException, is UnknownOutcomeException, is SiteException, is SiteLoginException -> message.orEmpty()
     is java.net.SocketTimeoutException -> "Brain не відповідає. Спробуйте ще раз."
     is IOException -> "Немає зв'язку з Brain. Перевірте інтернет."
     else -> "Помилка: ${message ?: javaClass.simpleName}"

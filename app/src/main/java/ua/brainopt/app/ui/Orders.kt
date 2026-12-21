@@ -24,11 +24,12 @@ import java.time.format.DateTimeFormatter
 
 @Composable
 fun OrdersTab(vm: MainViewModel, s: OrdersState, shipping: Boolean) {
-    if (vm.ordersDenied) { ReportOrdersTab(vm, s, shipping); return }
+    if (vm.ordersDenied && !vm.siteOn) { ReportOrdersTab(vm, s, shipping); return }
     LaunchedEffect(s) { if (!s.feed.loaded && !s.feed.loading) vm.loadOrders(s, true) }
     val list = rememberLazyListState()
     val scope = rememberCoroutineScope()
-    val reload = { scope.launch { list.scrollToItem(0) }; vm.loadOrders(s, true) }
+    // Список попереднього фільтра прибираємо одразу: інакше без зв'язку він лишався б під новим.
+    val reload = { scope.launch { list.scrollToItem(0) }; s.feed.reset(); vm.loadOrders(s, true) }
     Column(Modifier.fillMaxSize()) {
         if (!shipping) SearchField(s.query, "Номер замовлення", { s.query = it.filter(Char::isDigit) },
             reload, { s.query = ""; reload() })
@@ -41,7 +42,7 @@ fun OrdersTab(vm: MainViewModel, s: OrdersState, shipping: Boolean) {
             }
         }
         PeriodChips(s.period, listOf(7, 30, 90)) { s.period = it; reload() }
-        PullToRefreshBox(s.feed.loading && s.feed.items.isNotEmpty(), { vm.loadOrders(s, true) }, Modifier.weight(1f)) {
+        PullToRefreshBox(s.feed.loading && s.feed.items.isNotEmpty(), { vm.loadOrders(s, true, recheck = true) }, Modifier.weight(1f)) {
             LazyColumn(Modifier.fillMaxSize(), list, PaddingValues(16.dp, 8.dp, 16.dp, 24.dp),
                 verticalArrangement = Arrangement.spacedBy(10.dp)) {
                 if (shipping) item(key = "postal") {
@@ -53,7 +54,9 @@ fun OrdersTab(vm: MainViewModel, s: OrdersState, shipping: Boolean) {
                         }
                     }
                 }
-                if (s.feed.items.isNotEmpty()) item(key = "total") { Muted("Знайдено: ${s.feed.total}") }
+                if (s.feed.items.isNotEmpty()) item(key = "total") {
+                    Muted(if (vm.fromSite) "Показано: ${s.feed.items.size}, дані із сайту Brain" else "Знайдено: ${s.feed.total}")
+                }
                 items(s.feed.items, key = { it.id }) { OrderCard(it) { vm.open(Screen.OrderDetail(it.id)) } }
                 feedTail(s.feed, "Замовлень немає", "Змініть тип або оберіть більший період.",
                     { vm.loadOrders(s, false) }, { vm.loadOrders(s, true) })
@@ -97,6 +100,9 @@ private fun ReportOrdersTab(vm: MainViewModel, s: OrdersState, shipping: Boolean
                             Icon(Icons.AutoMirrored.Outlined.KeyboardArrowRight, "Відкрити звіт")
                         }
                     }
+                }
+                item(key = "site") {
+                    Button({ vm.open(Screen.Site(journal = false)) }, Modifier.fillMaxWidth()) { Text("Увійти на сайт, щоб бачити ціни") }
                 }
                 val error = l.error
                 if (error != null && l.orders != null) item(key = "error") { Text(error, color = MaterialTheme.colorScheme.error) }
@@ -189,8 +195,9 @@ private fun OrderCard(o: Order, onClick: () -> Unit) = Panel(onClick = onClick) 
 @Composable
 private fun OrderTags(o: Order) = FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
     Tag(o.type, warm = o.kind == OrderKind.Reserved, strong = o.kind == OrderKind.Shipped || o.kind == OrderKind.Prepaid)
-    if (o.status.isNotBlank()) Tag(o.status)
-    if (o.closed) Tag("Закрито")
+    if (o.status.isNotBlank() && o.status != o.type) Tag(o.status)
+    if (o.closed && !o.site) Tag("Закрито")
+    if (o.newComments > 0) Tag("Нові коментарі: ${o.newComments}", warm = true)
 }
 
 private enum class OrderDialog { Reserve, Ship, Close }
@@ -206,6 +213,8 @@ fun OrderDetailScreen(vm: MainViewModel, id: String) {
                 Text(if (o.kind == OrderKind.Reserved) "Подовжити бронь" else "Забронювати", maxLines = 1, overflow = TextOverflow.Ellipsis)
             }
             Button({ dialog = OrderDialog.Ship }, Modifier.weight(1f), enabled = !vm.busy) { Text("Відвантажити", maxLines = 1) }
+        } else if (o != null && o.site) BottomActions {
+            OutlinedButton({ vm.open(Screen.Site(journal = true)) }, Modifier.fillMaxWidth()) { Text("Відкрити журнал на сайті") }
         }
     }) { pad ->
         if (o == null) {
@@ -233,6 +242,8 @@ private fun OrderBody(vm: MainViewModel, o: Order, pad: PaddingValues, onClose: 
             Panel {
                 Text(money(o.amount, o.currency), style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.SemiBold)
                 Spacer(Modifier.height(8.dp)); OrderTags(o); Spacer(Modifier.height(8.dp))
+                Fact("Зараз коштує", o.actualAmount?.let { money(it, o.currency) }.orEmpty())
+                Fact("Документ", o.document)
                 Fact("Створено", shortDate(o.added))
                 Fact("Бронь до", o.reservedDate)
                 if (o.reservedQuantity > 0) Fact("Заброньовано", "${o.reservedQuantity} з ${o.quantity} шт.")
@@ -241,14 +252,16 @@ private fun OrderBody(vm: MainViewModel, o: Order, pad: PaddingValues, onClose: 
                 Fact("Доставка", target?.let { listOf(it.name, it.region).filter(String::isNotBlank).joinToString(", ") }.orEmpty())
                 Fact("Адреса", vm.dirs?.addresses?.firstOrNull { it.id == o.addressId }?.address.orEmpty())
                 Fact("Бухоблік", if (o.accounting) "Так" else "Ні")
+                if (o.site) Muted("Забронювати, відвантажити, закрити замовлення чи прочитати коментарі можна на сайті.", Modifier.padding(top = 8.dp))
             }
         }
         item { Heading("Товари: ${o.items.size}", Modifier.padding(top = 4.dp)) }
         items(o.items) { i ->
             val ref = vm.names[i.productId]
             Panel(onClick = { vm.open(Screen.ProductDetail(i.productId)) }) {
-                Text(ref?.name ?: "Товар ${i.productId}", maxLines = 3, overflow = TextOverflow.Ellipsis)
-                if (ref != null) Muted(ref.code)
+                Text(i.name.ifBlank { ref?.name ?: "Товар ${i.productId}" }, maxLines = 3, overflow = TextOverflow.Ellipsis)
+                val code = i.code.ifBlank { ref?.code.orEmpty() }
+                if (code.isNotBlank()) Muted(code)
                 Row(Modifier.padding(top = 6.dp)) {
                     Muted("${i.quantity} × ${money(i.price, o.currency)}", Modifier.weight(1f))
                     Text(money(i.price * i.quantity.toBigDecimal(), o.currency), fontWeight = FontWeight.SemiBold)

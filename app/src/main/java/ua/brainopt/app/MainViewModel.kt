@@ -31,6 +31,7 @@ sealed interface Screen {
     data class ReportOrderDetail(val number: String) : Screen
     data class ProductDetail(val id: String) : Screen
     data class Report(val type: ReportType) : Screen
+    data class Site(val journal: Boolean) : Screen
     data object Checkout : Screen
     data object Account : Screen
 }
@@ -105,6 +106,10 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     /** Brain відповів помилкою 34 на список замовлень: показуємо замовлення зі звіту, лише для перегляду. */
     var ordersDenied by mutableStateOf(false); private set
     val logistics = LogisticsState()
+    private val site = SiteReader(app)
+    /** Користувач увійшов на сайт, тож за помилки 34 замовлення читаємо звідти. */
+    var siteOn by mutableStateOf(store.get("site") != null); private set
+    val fromSite get() = ordersDenied && siteOn
     val known = mutableStateMapOf<String, Order>()
     val names = mutableStateMapOf<String, ProductRef>()
 
@@ -195,6 +200,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     private fun signedOut(reason: String?) {
         api.forgetSession()
         store.wipe()
+        site.stop(); Site.signOut(); siteOn = false
         login = null; loginError = reason
         stack.clear(); tab = Tab.Orders
         listOf(orders, shipments).forEach { it.feed.reset(); it.query = "" }
@@ -206,22 +212,30 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
 
     // Замовлення
 
-    fun loadOrders(s: OrdersState, reset: Boolean) {
+    /** recheck: спершу ще раз спитати API, чи Brain уже відкрив список. */
+    fun loadOrders(s: OrdersState, reset: Boolean, recheck: Boolean = false) {
         val f = s.feed
         if (reset) f.job?.cancel() else if (f.loading) return
         f.loading = true; f.error = null
         f.job = viewModelScope.launch {
-            val page = attempt({ f.error = it }) {
+            // Під час оновлення старий список лишається на екрані, тож помилку в його кінці не було б видно.
+            val page = attempt({ if (reset && f.items.isNotEmpty()) message = it else f.error = it }) {
                 val start = if (reset) 0 else f.offset
                 // У режимі звіту в полі пошуку може бути назва товару, а звичайний список шукає лише за номером.
-                val number = if (ordersDenied) null else s.query.trim().ifEmpty { null }
+                val number = if (ordersDenied && !siteOn) null else s.query.trim().ifEmpty { null }
+                if (fromSite && !recheck) return@attempt siteOrders(s.kind, s.period, start, number)
                 try {
                     api.orders(s.kind?.api, s.period.from.format(apiDate), s.period.to.format(apiDate), PAGE, start, number).also {
-                        if (ordersDenied) { ordersDenied = false; orders.query = ""; shipments.query = "" }
+                        if (ordersDenied) {
+                            if (!siteOn) { orders.query = ""; shipments.query = "" }
+                            ordersDenied = false
+                            listOf(orders, shipments).filter { it !== s }.forEach { it.feed.reset() }
+                        }
                     }
                 } catch (e: ApiException) {
                     if (e.code != NO_RIGHTS) throw e
-                    ordersDenied = true; null
+                    ordersDenied = true
+                    if (siteOn) siteOrders(s.kind, s.period, start, number) else null
                 }
             }
             if (page != null) {
@@ -236,6 +250,42 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             f.loading = false
         }
     }
+
+    private suspend fun siteOrders(kind: OrderKind?, p: Period, offset: Int, number: String?): OrderPage? = try {
+        SiteOrders.parse(site.read(SiteOrders.path(kind, p, offset, number)), offset)
+    } catch (e: SiteLoginException) {
+        if (siteOn) message = "Сайт Brain просить увійти ще раз. Поки що показуємо замовлення зі звіту."
+        siteOn = false; store.put("site", null)
+        null
+    }
+
+    /** Користувач увійшов на сайт у вікні додатка. */
+    fun siteConnected(close: Boolean) {
+        if (login == null) return
+        if (!siteOn) {
+            android.webkit.CookieManager.getInstance().flush()
+            store.put("site", "1"); siteOn = true
+            listOf(orders, shipments).forEach { it.feed.reset(); it.query = "" }
+        }
+        if (close && stack.lastOrNull() is Screen.Site) back()
+    }
+
+    /** На сайті користувач міг щось змінити. */
+    fun siteClosed() {
+        if (!fromSite) return
+        (stack.lastOrNull() as? Screen.OrderDetail)?.let { screen ->
+            viewModelScope.launch { attempt({ message = "Не вдалося оновити замовлення. $it" }) { refreshOrder(screen.id) } }
+        }
+        listOf(orders, shipments).filter { it.feed.loaded }.forEach { loadOrders(it, true) }
+    }
+
+    fun siteSignOut() {
+        listOf(orders, shipments).forEach { it.feed.reset() }
+        site.stop(); Site.signOut()
+        siteOn = false; store.put("site", null)
+    }
+
+    override fun onCleared() = site.close()
 
     /**
      * Завантажує звіт одразу за 90 днів, а коротші періоди відбираємо на телефоні: Brain віддає звіт раз на 5 хвилин.
@@ -276,7 +326,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         loadOrders(s, true)
         viewModelScope.launch {
             s.feed.job?.join()
-            if (ordersDenied) loadLogistics(s.period, true)
+            if (ordersDenied && !siteOn) loadLogistics(s.period, true)
         }
     }
 
@@ -297,20 +347,21 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     private fun ordersChanged() {
         loadOrders(orders, true)
         if (shipments.feed.loaded) loadOrders(shipments, true)
-        if (ordersDenied && !isFresh(logistics.loadedAt)) loadLogistics(orders.period, true)
+        if (ordersDenied && !siteOn && !isFresh(logistics.loadedAt)) loadLogistics(orders.period, true)
     }
 
     private suspend fun refreshOrder(id: String) {
         val added = known[id]?.added?.take(10)?.let { runCatching { LocalDate.parse(it) }.getOrNull() }
         val from = added ?: LocalDate.now().minusDays(90)
-        api.orders(null, from.format(apiDate), LocalDate.now().format(apiDate), PAGE, 0, id)
-            .list.firstOrNull { it.id == id }?.let { known[id] = it }
+        val page = if (fromSite) siteOrders(null, Period(from, LocalDate.now()), 0, id)
+            else api.orders(null, from.format(apiDate), LocalDate.now().format(apiDate), PAGE, 0, id)
+        page?.list?.firstOrNull { it.id == id }?.let { known[id] = it }
     }
 
     fun loadOrder(id: String) {
         viewModelScope.launch {
             if (known[id] == null) attempt({ message = it }) { refreshOrder(id) }
-            known[id]?.items?.forEach { resolveName(it.productId) }
+            known[id]?.items?.filter { it.name.isBlank() }?.forEach { resolveName(it.productId) }
         }
         loadDirs()
     }

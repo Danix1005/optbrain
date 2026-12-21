@@ -42,6 +42,8 @@ enum class OrderKind(val api: String, val title: String, val names: List<String>
 
 data class OrderItem(
     val productId: String, val quantity: Int, val price: BigDecimal, val reserved: Int, val deliveryTime: String,
+    /** Назву й код дає лише сайт: API повертає самий ідентифікатор товару. */
+    val name: String = "", val code: String = "",
 )
 
 data class OrderComment(val time: String, val author: String, val text: String)
@@ -51,12 +53,14 @@ data class Order(
     val amount: BigDecimal, val reservedDate: String, val reservedQuantity: Int, val shippingDate: String,
     val accounting: Boolean, val closed: Boolean, val targetId: String, val addressId: String,
     val added: String, val items: List<OrderItem>, val comments: List<OrderComment>,
+    /** Прочитано із сайту: дії через API для такого замовлення недоступні. */
+    val site: Boolean = false, val document: String = "", val actualAmount: BigDecimal? = null, val newComments: Int = 0,
 ) {
     val kind get() = OrderKind.of(type)
     private val shipped get() = kind == OrderKind.Shipped || kind == OrderKind.Prepaid
-    val canReserve get() = !closed && !shipped
-    val canShip get() = !closed && !shipped
-    val canClose get() = !closed && !shipped
+    val canReserve get() = !site && !closed && !shipped
+    val canShip get() = !site && !closed && !shipped
+    val canClose get() = !site && !closed && !shipped
 
     companion object {
         fun parse(o: JSONObject) = Order(

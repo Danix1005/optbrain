@@ -39,9 +39,12 @@ android {
             // Debug ніколи не звертається до справжнього Brain, якщо адресу не передати явно через -PapiUrl.
             val url = providers.gradleProperty("apiUrl").getOrElse("http://10.0.2.2:8099/")
             buildConfigField("String", "API_URL", "\"$url\"")
+            val site = providers.gradleProperty("siteUrl").getOrElse("http://10.0.2.2:8099/")
+            buildConfigField("String", "SITE_URL", "\"$site\"")
         }
         release {
             buildConfigField("String", "API_URL", "\"https://api.brain.com.ua/\"")
+            buildConfigField("String", "SITE_URL", "\"https://opt.brain.com.ua/\"")
             isMinifyEnabled = true
             isShrinkResources = true
             proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"))

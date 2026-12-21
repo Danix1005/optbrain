@@ -3,7 +3,9 @@
 // Логін test, пароль test: повний доступ. Логін limited, пароль test: користувач,
 // якому Brain на список замовлень і більшість звітів відповідає помилкою 34, а каталог, кошик, доставку
 // і звіт «Замовлення (логістика)» показує.
+// Сайт (вхід усередині додатка) імітує mock-site.js: логін test, пароль test.
 const http = require('http');
+const site = require('./mock-site');
 const pad = n => String(n).padStart(2, '0');
 const day = (shift = 0) => { const d = new Date(Date.now() + shift * 864e5); return d; };
 const dmy = d => `${pad(d.getDate())}.${pad(d.getMonth() + 1)}.${d.getFullYear()}`;
@@ -45,6 +47,7 @@ http.createServer((req, res) => {
     const u = new URL(req.url, 'http://x'), q = u.searchParams, f = new URLSearchParams(body);
     const s = decodeURIComponent(u.pathname).split('/').filter(Boolean);
     console.log(req.method, u.pathname + u.search, s[0] === 'auth' ? '' : body ? decodeURIComponent(body) : '');
+    if (site(req, res, u, f, orders, products)) return;
     const send = o => { res.setHeader('Content-Type', 'application/json'); res.end(JSON.stringify(o)); };
     const ok = (result, extra) => send({ status: 1, ...(result === undefined ? {} : { result }), ...extra });
     const err = (c, m = 'mock error') => send({ status: 0, error_code: c, error_message: m });

@@ -60,6 +60,7 @@ fun Root(vm: MainViewModel) {
                     is Screen.ReportOrderDetail -> ReportOrderScreen(vm, screen.number)
                     is Screen.ProductDetail -> ProductScreen(vm, screen.id)
                     is Screen.Report -> ReportScreen(vm, screen.type)
+                    is Screen.Site -> SiteScreen(vm, screen.journal)
                     Screen.Checkout -> CheckoutScreen(vm)
                     Screen.Account -> AccountScreen(vm)
                 }
@@ -153,11 +154,20 @@ private fun AccountScreen(vm: MainViewModel) {
         Column(Modifier.padding(pad).verticalScroll(rememberScrollState()).padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
             Panel { Muted("Ви увійшли як"); Heading(vm.login.orEmpty()) }
             if (vm.currencies.isNotEmpty()) Panel { Heading("Курси Brain"); vm.currencies.forEach { Fact(it.name, it.value) } }
+            if (vm.siteOn || vm.ordersDenied) Panel {
+                Heading("Сайт Brain")
+                Muted(if (vm.siteOn) "Вхід виконано. Поки Brain не відкрив список замовлень для додатка, вони беруться із сайту."
+                    else "Увійдіть, щоб бачити всі замовлення з цінами, а не лише звіт.", Modifier.padding(vertical = 6.dp))
+                if (vm.siteOn) {
+                    OutlinedButton({ vm.open(Screen.Site(journal = true)) }, Modifier.fillMaxWidth()) { Text("Відкрити сайт") }
+                    TextButton(vm::siteSignOut, Modifier.fillMaxWidth()) { Text("Вийти із сайту") }
+                } else Button({ vm.open(Screen.Site(journal = false)) }, Modifier.fillMaxWidth()) { Text("Увійти на сайт") }
+            }
             UpdatePanel(vm)
             OutlinedButton({ leaving = true }, Modifier.fillMaxWidth()) { Text("Вийти") }
         }
     }
-    if (leaving) Confirm("Вийти з облікового запису?", "Збережений вхід і завантажені звіти буде видалено з телефону.", "Вийти",
+    if (leaving) Confirm("Вийти з облікового запису?", "Збережений вхід, вхід на сайт і завантажені звіти буде видалено з телефону.", "Вийти",
         { leaving = false }, vm::signOut)
 }
 
