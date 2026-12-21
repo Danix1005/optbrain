@@ -43,6 +43,18 @@ class ApiTest {
         assertEquals(listOf("/auth", "/order/77/reserve/old", "/auth", "/order/77/reserve/new"), List(4) { path() })
     }
 
+    @Test fun missingRightsAreExplainedWithoutRelogin() = test {
+        reply("""{"status":1,"result":"sid1"}""")
+        reply("""{"status":0,"error_code":34,"error_message":"Not enough permissions. Connect to administrator."}""")
+        reply("""{"status":1,"result":[]}""")
+        try { api.orders(null, "01.12.2026", "21.12.2026", 50, 0); fail() } catch (e: ApiException) {
+            assertEquals(34, e.code)
+            assertTrue(e.message, e.message!!.contains("«Адміністратор»"))
+        }
+        api.cart() // та сама сесія далі працює для дозволених розділів
+        assertEquals(listOf("/auth", "/orders/sid1", "/order/sid1"), List(3) { path()!!.substringBefore("?") })
+    }
+
     @Test fun lostResponseIsNotRetried() = test {
         reply("""{"status":1,"result":"s"}""")
         server.enqueue(MockResponse().setSocketPolicy(SocketPolicy.DISCONNECT_AFTER_REQUEST))

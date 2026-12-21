@@ -124,7 +124,8 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     } catch (e: CancellationException) {
         throw e
     } catch (e: Exception) {
-        if (e is ApiException && (e.code == 6 || e.code == 7) && login != null) {
+        // 6 і 58 — неправильні дані входу, 7 — користувача заблоковано.
+        if (e is ApiException && e.code in setOf(6, 7, 58) && login != null) {
             signedOut("Brain не прийняв збережений пароль. Увійдіть ще раз.")
         } else onError(e.userText())
         null

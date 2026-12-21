@@ -1,5 +1,7 @@
 // Тестовий сервер, що імітує API Brain: node tools/mock-server.js
-// Логін test, пароль test. Дані вигадані. Дозволяє перевіряти дії без реальних замовлень.
+// Дані вигадані. Дозволяє перевіряти дії без реальних замовлень.
+// Логін test, пароль test: повний доступ. Логін limited, пароль test: користувач без статусу «Адміністратор»,
+// якому Brain на список замовлень відповідає помилкою 34, а каталог, кошик і доставку показує.
 const http = require('http');
 const pad = n => String(n).padStart(2, '0');
 const day = (shift = 0) => { const d = new Date(Date.now() + shift * 864e5); return d; };
@@ -33,7 +35,8 @@ const kinds = ['new', 'reserved', 'ordered', 'invoice', 'ordered'];
 const orders = Array.from({ length: 70 }, (_, i) => order(kinds[i % 5], -Math.floor(i / 3), [[i % 6 === 5 ? 0 : i % 6, 1 + i % 3], [(i + 7) % 24 || 1, 2]]));
 let cart = [];
 const reportAt = {};
-let sid = 'sid' + Date.now();
+let session = Date.now(); // щоб після перезапуску SID не повторювались
+let sessions = {}; // SID -> логін
 
 http.createServer((req, res) => {
   let body = '';
@@ -44,9 +47,17 @@ http.createServer((req, res) => {
     const send = o => { res.setHeader('Content-Type', 'application/json'); res.end(JSON.stringify(o)); };
     const ok = (result, extra) => send({ status: 1, ...(result === undefined ? {} : { result }), ...extra });
     const err = (c, m = 'mock error') => send({ status: 0, error_code: c, error_message: m });
-    if (s[0] === 'expire') { sid = 'sid' + Date.now(); return ok(1); }
-    if (s[0] === 'auth') return f.get('login') === 'test' && f.get('password') === '098f6bcd4621d373cade4e832627b4f6' ? ok(sid) : err(6);
-    if (s.pop() !== sid) return err(5);
+    if (s[0] === 'expire') { sessions = {}; return ok(1); }
+    if (s[0] === 'auth') {
+      const login = f.get('login');
+      if (!['test', 'limited'].includes(login)) return err(58, 'Incorrect emailPhone or password');
+      if (f.get('password') !== '098f6bcd4621d373cade4e832627b4f6') return err(6, 'Incorrect login or password');
+      const id = `sid${++session}`; sessions[id] = login; return ok(id);
+    }
+    const user = sessions[s.pop()];
+    if (!user) return err(5, 'Session identifier is outdate');
+    if (s[0] === 'logout') { delete sessions[u.pathname.split('/').pop()]; return ok('1'); }
+    if (user === 'limited' && s[0] === 'orders') return err(34, 'Not enough permissions. Connect to administrator.');
     const page = list => { const o = +q.get('offset') || 0; return { list: list.slice(o, o + (+q.get('limit') || 100)), count: list.length }; };
     const find = id => orders.find(o => o.orderID === id);
     const key = s.join('/');
@@ -62,7 +73,10 @@ http.createServer((req, res) => {
       if (s[2] === 'reserve') { o.kind = 'reserved'; o.reserveddate = f.get('reserveddate') || dmy(day(1)); o.reservedquantity = o.quantity; return ok(undefined, { reserveddate: o.reserveddate }); }
       if (s[2] === 'ship') { o.kind = 'ordered'; o.status = 'Обробка'; o.shipingdate = f.get('shipingdate') || dmy(day()) + ' 18:00'; if (f.get('accounting')) o.accounting = f.get('accounting'); return ok(); }
       if (s[2] === 'close') { o.closed = '1'; return ok(); } }
-    if (key === 'orders') { const d = x => new Date(x.split('.').reverse().join('-') + 'T00:00:00'); const a = d(q.get('date_start')), b = +d(q.get('date_finish')) + 864e5;
+    if (key === 'orders') { const d = x => new Date(x.split('.').reverse().join('-') + 'T00:00:00'); const now = new Date();
+      // Як у Brain: без обох дат береться період від першого числа поточного місяця до сьогодні.
+      const own = q.get('date_start') && q.get('date_finish');
+      const a = own ? d(q.get('date_start')) : new Date(now.getFullYear(), now.getMonth(), 1), b = own ? +d(q.get('date_finish')) + 864e5 : +now;
       return ok(page(orders.filter(o => (!q.get('type') || o.kind === q.get('type')) && (!q.get('orderID') || o.orderID === q.get('orderID')) && o.date >= a && o.date < b)
         .map(({ kind, date, ...o }) => ({ ...o, type: types[kind], add_time: ymd(date) })))); }
     if (key === 'categories') return ok([[11, 1, "Комп'ютери"], [21, 1, 'Ноутбуки'], [12, 11, 'Комплектуючі'], [13, 11, 'Монітори']].map(([categoryID, parentID, name]) => ({ categoryID, parentID, realcat: 0, name })));
