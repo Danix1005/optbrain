@@ -7,3 +7,4 @@ keystore.properties
 *.jks
 dist/
 node_modules/
+.local/

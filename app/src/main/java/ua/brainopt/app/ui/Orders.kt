@@ -11,6 +11,7 @@ import androidx.compose.material.icons.outlined.*
 import androidx.compose.material3.*
 import androidx.compose.material3.pulltorefresh.PullToRefreshBox
 import androidx.compose.runtime.*
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.*
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -23,6 +24,7 @@ import java.time.format.DateTimeFormatter
 
 @Composable
 fun OrdersTab(vm: MainViewModel, s: OrdersState, shipping: Boolean) {
+    if (vm.ordersDenied) { ReportOrdersTab(vm, s, shipping); return }
     LaunchedEffect(s) { if (!s.feed.loaded && !s.feed.loading) vm.loadOrders(s, true) }
     val list = rememberLazyListState()
     val scope = rememberCoroutineScope()
@@ -55,6 +57,114 @@ fun OrdersTab(vm: MainViewModel, s: OrdersState, shipping: Boolean) {
                 items(s.feed.items, key = { it.id }) { OrderCard(it) { vm.open(Screen.OrderDetail(it.id)) } }
                 feedTail(s.feed, "Замовлень немає", "Змініть тип або оберіть більший період.",
                     { vm.loadOrders(s, false) }, { vm.loadOrders(s, true) })
+            }
+        }
+    }
+}
+
+private val dateTime: DateTimeFormatter = DateTimeFormatter.ofPattern("dd.MM.yyyy HH:mm")
+
+/** Замовлення зі звіту Brain, коли звичайний список закритий (помилка 34). Лише перегляд. */
+@Composable
+private fun ReportOrdersTab(vm: MainViewModel, s: OrdersState, shipping: Boolean) {
+    val l = vm.logistics
+    LaunchedEffect(s.period) { vm.loadLogistics(s.period, false) }
+    val inPeriod = l.orders.orEmpty().filter { it.created.toLocalDate() in s.period.from..s.period.to }
+    val shown = inPeriod.filter { (s.pending == null || (it.left > 0) == s.pending) && it.matches(s.query.trim()) }
+        .sortedByDescending { it.created }
+    // Новий фільтр показує список згори, а повернення із замовлення лишає його на місці.
+    val list = rememberSaveable(s.period, s.pending, s.query, saver = LazyListState.Saver) { LazyListState() }
+    Column(Modifier.fillMaxSize()) {
+        SearchField(s.query, "Номер, код або назва товару", { s.query = it }, {}, { s.query = "" })
+        Row(Modifier.horizontalScroll(rememberScrollState()).padding(horizontal = 16.dp), Arrangement.spacedBy(8.dp)) {
+            (if (shipping) listOf(true to "До відвантаження", false to "Відвантажені")
+            else listOf(null to "Усі", true to "Не відвантажені", false to "Відвантажені")).forEach { (value, title) ->
+                FilterChip(s.pending == value, { s.pending = value }, { Text(title) })
+            }
+        }
+        PeriodChips(s.period, listOf(7, 30, 90), 92) { s.period = it }
+        PullToRefreshBox(l.loading && l.orders != null || s.feed.loading, { vm.retryOrders(s) }, Modifier.weight(1f)) {
+            LazyColumn(Modifier.fillMaxSize(), list, PaddingValues(16.dp, 8.dp, 16.dp, 24.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                item(key = "about") {
+                    Panel(onClick = { vm.openLogisticsReport() }) {
+                        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                            Column(Modifier.weight(1f)) {
+                                Text("Лише перегляд, без цін", fontWeight = FontWeight.SemiBold)
+                                Muted("Brain закрив список замовлень для вашого логіна, тому показуємо звіт «Замовлення (логістика)»" +
+                                    if (l.loadedAt > 0) ", станом на ${stamp(l.loadedAt)}." else ".")
+                            }
+                            Icon(Icons.AutoMirrored.Outlined.KeyboardArrowRight, "Відкрити звіт")
+                        }
+                    }
+                }
+                val error = l.error
+                if (error != null && l.orders != null) item(key = "error") { Text(error, color = MaterialTheme.colorScheme.error) }
+                if (shown.isNotEmpty()) item(key = "total") { Muted("Знайдено: ${shown.size}") }
+                items(shown) { ReportOrderCard(it) { vm.open(Screen.ReportOrderDetail(it.number)) } }
+                if (shown.isEmpty()) item {
+                    when {
+                        l.loading && l.orders == null -> Loading()
+                        l.unreadable -> Notice("Не вдалося розібрати звіт", "Можливо, Brain змінив його вигляд. Звіт можна переглянути повністю.",
+                            "Відкрити звіт") { vm.openLogisticsReport() }
+                        error != null -> if (l.orders == null) Notice("Не вдалося завантажити", error, "Повторити") { vm.retryOrders(s) }
+                        else -> Notice("Замовлень немає", "Змініть фільтр або оберіть більший період.")
+                    }
+                }
+            }
+        }
+    }
+}
+
+private fun stamp(time: Long) = java.time.Instant.ofEpochMilli(time).atZone(java.time.ZoneId.systemDefault()).format(DateTimeFormatter.ofPattern("dd.MM HH:mm"))
+
+@Composable
+private fun ReportOrderCard(o: ReportOrder, onClick: () -> Unit) = Panel(onClick = onClick) {
+    Heading("№ ${o.number}")
+    Muted("${o.created.format(dateTime)} · ${o.quantity} шт.", Modifier.padding(top = 2.dp, bottom = 8.dp))
+    ReportOrderTags(o)
+    if (o.left > 0 && o.reservedUntil.isNotBlank()) Muted("Бронь до ${o.reservedUntil}", Modifier.padding(top = 8.dp))
+    if (o.shipping.isNotBlank()) Muted("Відвантаження ${o.shipping}", Modifier.padding(top = 8.dp))
+}
+
+@Composable
+private fun ReportOrderTags(o: ReportOrder) = FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+    if (o.status.isNotBlank()) Tag(o.status, strong = o.left == 0)
+    if (o.left > 0) Tag("Залишилося ${o.left} шт.", warm = true)
+}
+
+@Composable
+fun ReportOrderScreen(vm: MainViewModel, number: String) {
+    val o = vm.logistics.orders?.firstOrNull { it.number == number }
+    SubScreen("Замовлення № $number", vm::back) { pad ->
+        if (o == null) Box(Modifier.padding(pad)) { Notice("Замовлення немає у звіті", "Поверніться до списку й оновіть його.") }
+        else LazyColumn(Modifier.padding(pad).fillMaxSize(), contentPadding = PaddingValues(16.dp, 8.dp, 16.dp, 24.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp)) {
+            item {
+                Panel {
+                    ReportOrderTags(o); Spacer(Modifier.height(8.dp))
+                    Fact("Створено", o.created.format(dateTime))
+                    Fact("Відвантаження", o.shipping)
+                    Fact("Бронь до", o.reservedUntil)
+                    Fact("Пункт видачі", o.target)
+                    Fact("Клієнт", o.client)
+                    Muted("Забронювати, відвантажити чи закрити це замовлення можна лише на сайті opt.brain.com.ua.", Modifier.padding(top = 8.dp))
+                }
+            }
+            item { Heading("Товари: ${o.items.size}", Modifier.padding(top = 4.dp)) }
+            items(o.items) { i ->
+                Panel(onClick = { vm.openProductByCode(i.code) }) {
+                    Text(i.name, maxLines = 3, overflow = TextOverflow.Ellipsis)
+                    Muted(i.code)
+                    Row(Modifier.padding(top = 6.dp), verticalAlignment = Alignment.CenterVertically) {
+                        Muted("Замовлено ${i.ordered} · видано ${i.issued}", Modifier.weight(1f))
+                        if (i.left > 0) Tag("Залишилося ${i.left}", warm = true)
+                    }
+                    i.supplies.forEach { p ->
+                        Muted("${p.source} ${p.quantity} шт." + (if (p.place.isNotBlank()) ", ${p.place}" else "") +
+                            if (p.arrival.isNotBlank()) ", прибуття ${p.arrival}" else "", Modifier.padding(top = 4.dp))
+                    }
+                }
             }
         }
     }

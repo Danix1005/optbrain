@@ -11,6 +11,9 @@ import androidx.lifecycle.viewModelScope
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
@@ -25,6 +28,7 @@ enum class Tab(val title: String) {
 
 sealed interface Screen {
     data class OrderDetail(val id: String) : Screen
+    data class ReportOrderDetail(val number: String) : Screen
     data class ProductDetail(val id: String) : Screen
     data class Report(val type: ReportType) : Screen
     data object Checkout : Screen
@@ -54,6 +58,21 @@ class OrdersState(kind: OrderKind?) {
     var period by mutableStateOf(Period.last(30))
     var query by mutableStateOf("")
     val feed = Feed<Order>()
+    /** Фільтр замовлень зі звіту: true — є що відвантажити, false — усе видано, null — усі. */
+    var pending by mutableStateOf(if (kind == null) null else true)
+}
+
+/** Замовлення зі звіту «Замовлення (логістика)» на випадок, коли Brain не дає списку замовлень. */
+class LogisticsState {
+    var orders by mutableStateOf<List<ReportOrder>?>(null)
+    var loading by mutableStateOf(false)
+    var error by mutableStateOf<String?>(null)
+    /** Звіт отримано, але розібрати його не вдалося. */
+    var unreadable by mutableStateOf(false)
+    var loadedAt by mutableStateOf(0L)
+    var shown by mutableStateOf<Period?>(null)
+    var job: Job? = null
+    fun reset() { job?.cancel(); orders = null; loading = false; error = null; unreadable = false; loadedAt = 0; shown = null }
 }
 
 class ReportState {
@@ -83,6 +102,9 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
 
     val orders = OrdersState(null)
     val shipments = OrdersState(OrderKind.Reserved)
+    /** Brain відповів помилкою 34 на список замовлень: показуємо замовлення зі звіту, лише для перегляду. */
+    var ordersDenied by mutableStateOf(false); private set
+    val logistics = LogisticsState()
     val known = mutableStateMapOf<String, Order>()
     val names = mutableStateMapOf<String, ProductRef>()
 
@@ -117,7 +139,11 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     private var updateFile: File? = null
     private var downloadJob: Job? = null
 
-    init { checkUpdates(manual = false) }
+    init {
+        checkUpdates(manual = false)
+        // Версії до 1.3 не вміли прочитати відповідь Brain і зберігали замість звіту порожній файл.
+        store.reportsDir.listFiles()?.forEach { if (it.length() == 0L) it.delete() }
+    }
 
     private suspend fun <T> attempt(onError: (String) -> Unit, block: suspend () -> T): T? = try {
         block()
@@ -172,6 +198,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         login = null; loginError = reason
         stack.clear(); tab = Tab.Orders
         listOf(orders, shipments).forEach { it.feed.reset(); it.query = "" }
+        logistics.reset(); ordersDenied = false
         products.reset(); known.clear(); names.clear(); details.clear(); reports.clear(); path.clear()
         cart.clear(); cartLoaded = false; categories = emptyList(); dirs = null; currencies = emptyList()
         search = ""; shownSearch = ""
@@ -186,8 +213,16 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         f.job = viewModelScope.launch {
             val page = attempt({ f.error = it }) {
                 val start = if (reset) 0 else f.offset
-                api.orders(s.kind?.api, s.period.from.format(apiDate), s.period.to.format(apiDate),
-                    PAGE, start, s.query.trim().ifEmpty { null })
+                // У режимі звіту в полі пошуку може бути назва товару, а звичайний список шукає лише за номером.
+                val number = if (ordersDenied) null else s.query.trim().ifEmpty { null }
+                try {
+                    api.orders(s.kind?.api, s.period.from.format(apiDate), s.period.to.format(apiDate), PAGE, start, number).also {
+                        if (ordersDenied) { ordersDenied = false; orders.query = ""; shipments.query = "" }
+                    }
+                } catch (e: ApiException) {
+                    if (e.code != NO_RIGHTS) throw e
+                    ordersDenied = true; null
+                }
             }
             if (page != null) {
                 if (reset) { f.items.clear(); f.offset = 0 }
@@ -202,10 +237,67 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
+    /**
+     * Завантажує звіт одразу за 90 днів, а коротші періоди відбираємо на телефоні: Brain віддає звіт раз на 5 хвилин.
+     * Спершу показуємо збережений на диску.
+     */
+    fun loadLogistics(period: Period, refresh: Boolean) {
+        val l = logistics
+        val p = Period.last(90).let { if (period.from >= it.from) it else period }
+        if (l.shown == p && (l.loading || !refresh)) return
+        if (l.shown == p && isFresh(l.loadedAt)) {
+            message = "Дані щойно оновлено. Brain віддає цей звіт раз на 5 хвилин."
+            return
+        }
+        l.job?.cancel()
+        l.loading = true; l.error = null
+        if (l.shown != p) { l.orders = null; l.unreadable = false; l.shown = p; l.loadedAt = 0 }
+        l.job = viewModelScope.launch {
+            val f = file(ReportType.Logistics, p, "html")
+            suspend fun show() {
+                val parsed = withContext(Dispatchers.Default) { runCatching { LogisticsReport.parse(f.readText()) }.getOrNull() }
+                l.orders = parsed; l.unreadable = parsed == null; l.loadedAt = f.lastModified()
+            }
+            // Свіжіший файл міг з'явитися і з екрана звітів.
+            if (f.lastModified() > l.loadedAt) show()
+            if (!isFresh(f.lastModified())) attempt({ l.error = it }) {
+                downloadReport(ReportType.Logistics, p)
+                show()
+            }
+            l.loading = false
+        }
+    }
+
+    private fun isFresh(time: Long) = System.currentTimeMillis() - time < 300_000
+
+    /** Оновлення в режимі звіту: спершу перевіряємо, чи не відкрив Brain звичайний список. */
+    fun retryOrders(s: OrdersState) {
+        if (s.feed.loading) return
+        loadOrders(s, true)
+        viewModelScope.launch {
+            s.feed.job?.join()
+            if (ordersDenied) loadLogistics(s.period, true)
+        }
+    }
+
+    /** Відкриває повний звіт за той самий період, щоб не витрачати ще один запит. */
+    fun openLogisticsReport() {
+        val r = report(ReportType.Logistics)
+        logistics.shown?.takeIf { !r.loading }?.let { r.period = it; openSaved(ReportType.Logistics) }
+        open(Screen.Report(ReportType.Logistics))
+    }
+
+    fun openProductByCode(code: String) = action {
+        val p = api.productByCode(code)
+        details[p.id] = p; rememberNames(listOf(p))
+        open(Screen.ProductDetail(p.id))
+    }
+
     /** Після зміни перечитуємо обидва списки: замовлення могло перейти з одного в інший. */
     private fun ordersChanged() {
         loadOrders(orders, true)
         if (shipments.feed.loaded) loadOrders(shipments, true)
+        if (ordersDenied && !isFresh(logistics.loadedAt)) loadLogistics(orders.period, true)
     }
 
     private suspend fun refreshOrder(id: String) {
@@ -376,7 +468,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         store.put("address", address?.id); store.put("contact", contact?.id)
         message = if (id.isNotBlank()) "Створено замовлення $id" else "Замовлення створено"
         back(); tab = Tab.Orders
-        orders.kind = null; orders.query = ""; orders.period = Period.last(30)
+        orders.kind = null; orders.pending = null; orders.query = ""; orders.period = Period.last(30)
         attempt({}) { refreshCart() }
         if (id.isNotBlank()) {
             attempt({}) { refreshOrder(id) }
@@ -396,6 +488,18 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
 
     fun report(type: ReportType) = reports.getOrPut(type) { ReportState() }
 
+    /** Зберігає звіт, навіть якщо він уже не потрібен екрану: Brain цей запит порахував. Після виходу з облікового запису не зберігає. */
+    private suspend fun downloadReport(type: ReportType, p: Period): String {
+        val user = login
+        try {
+            return withContext(NonCancellable) {
+                api.reportHtml(type, p.from.format(apiDate), p.to.format(apiDate)).also {
+                    if (login == user) withContext(Dispatchers.IO) { file(type, p, "html").writeText(it) }
+                }
+            }
+        } finally { currentCoroutineContext().ensureActive() }
+    }
+
     /** Показує збережений звіт за обраний період, не витрачаючи ліміт запитів. */
     fun openSaved(type: ReportType) {
         val s = report(type)
@@ -413,9 +517,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             val f = file(type, p, "html")
             attempt({ s.error = it }) {
                 val cached = withContext(Dispatchers.IO) { if (!force && f.exists()) f.readText() else null }
-                val html = cached ?: api.reportHtml(type, p.from.format(apiDate), p.to.format(apiDate)).also {
-                    withContext(Dispatchers.IO) { f.writeText(it) }
-                }
+                val html = cached ?: downloadReport(type, p)
                 s.html = html; s.loadedAt = f.lastModified(); s.shown = p
             }
             s.loading = false
@@ -426,7 +528,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         val p = report(type).period
         action {
             val f = file(type, p, "xls")
-            if (!f.exists() || System.currentTimeMillis() - f.lastModified() > 300_000) {
+            if (!f.exists() || !isFresh(f.lastModified())) {
                 val bytes = api.reportXls(type, p.from.format(apiDate), p.to.format(apiDate))
                 withContext(Dispatchers.IO) { f.writeBytes(bytes) }
             }
@@ -483,6 +585,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
 
     private companion object {
         const val PAGE = 50
+        const val NO_RIGHTS = 34
         const val ROOT_CATEGORY = "1" // батько всіх категорій верхнього рівня
         val CODE = Regex("(?i)[A-Z]{1,2}\\d{6,8}")
         val NOT_FOUND = setOf(23, 32, 53)

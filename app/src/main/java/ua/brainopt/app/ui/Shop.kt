@@ -268,12 +268,16 @@ fun CheckoutScreen(vm: MainViewModel) {
                 if (dirs.contacts.isNotEmpty()) Picker("Контактна особа", contact?.name ?: "Не вказано",
                     listOf<Contact?>(null) + dirs.contacts, { it?.name ?: "Не вказувати" }, { it?.position.orEmpty() }) { contact = it }
                 OutlinedTextField(comment, { comment = it }, Modifier.fillMaxWidth(), label = { Text("Коментар") }, minLines = 2)
-                Muted("Забронювати або відвантажити замовлення можна на наступному екрані.")
+                Muted(if (vm.ordersDenied) ORDERS_ON_SITE else "Забронювати або відвантажити замовлення можна на наступному екрані.")
             }
         }
     }
     val t = target
     if (confirming && t != null) Confirm("Створити замовлення?", "${vm.cart.sumOf { it.quantity }} шт. на ${money(total, currency)}\n${t.name}\n" +
-        (address?.address ?: if (addresses.isNotEmpty()) "Увага: адресу доставки не вказано." else ""),
+        (address?.address ?: if (addresses.isNotEmpty()) "Увага: адресу доставки не вказано." else "") +
+        if (vm.ordersDenied) "\n\n$ORDERS_ON_SITE" else "",
         "Створити", { confirming = false }) { vm.checkout(currency, t, address, contact, comment.trim()) }
 }
+
+private const val ORDERS_ON_SITE = "Brain закрив для вашого логіна список замовлень в API. Нове замовлення може з'явитися в додатку із запізненням, " +
+    "а забронювати й відвантажити його можна лише на сайті."

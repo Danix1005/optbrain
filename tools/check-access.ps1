@@ -5,11 +5,15 @@
 #
 #   powershell -ExecutionPolicy Bypass -File .\tools\check-access.ps1
 #
+# З параметром -SaveReport замість перевірки зберігає звіт «Замовлення (логістика)» за 90 днів у папку .local
+# (вона не потрапляє в git). Це зразок для розробки; у ньому є ваші замовлення, ім'я й телефон.
+#
 # Параметр -Password потрібен лише для автоматичних тестів; у звичайному запуску його не вказуйте.
 param(
     [string]$Login = "",
     [string]$Api = "https://api.brain.com.ua",
-    [SecureString]$Password
+    [SecureString]$Password,
+    [switch]$SaveReport
 )
 
 $ErrorActionPreference = "Continue"
@@ -84,8 +88,15 @@ function Invoke-Brain([string]$Method, [string]$Path, [hashtable]$Body) {
 
 function Format-Result($r) {
     switch ("$($r.status)|$($r.error_code)") {
-        { $_ -like "1|*" } { return "OK" }
+        { $_ -like "1|*" } {
+            # Лише кількість записів: самі дані на екран не виводимо.
+            # Не .Count: у PowerShell він є і в звичайного рядка (HTML звіту).
+            if ($r.result -is [pscustomobject] -and $r.result.PSObject.Properties["count"]) { return "OK, записів: $($r.result.PSObject.Properties["count"].Value)" }
+            if ($r.result -is [array]) { return "OK, записів: $($r.result.Count)" }
+            return "OK"
+        }
         "0|34" { return "немає прав (помилка 34)" }
+        "0|37" { return "OK (доступ є, але Brain не зміг сформувати звіт)" }
         "0|54" { return "OK (доступ є, але звіт запитували менш як 5 хвилин тому)" }
         "0|" { return "помилка: $($r.error_message)" }
         default { return "помилка $($r.error_code): $($r.error_message)" }
@@ -100,38 +111,72 @@ Write-Host ("Вхід: {0}" -f (Format-Result $auth))
 if ("$($auth.status)" -ne "1") { exit 1 }
 
 $sid = $auth.result
-$to = (Get-Date).ToString("dd.MM.yyyy"); $from = (Get-Date).AddDays(-30).ToString("dd.MM.yyyy")
-$checks = [ordered]@{
-    "Замовлення за 30 днів"      = "orders/$sid`?limit=1&date_start=$from&date_finish=$to"
-    "Замовлення без фільтрів"    = "orders/$sid"
-    "Чернетки"                   = "orders/$sid`?type=new&limit=1&date_start=$from&date_finish=$to"
-    "Звіт з резервів"            = "report/reserves/$sid"
-    "Кошик"                      = "order/$sid"
-    "Каталог"                    = "categories/$sid"
-    "Пункти видачі та доставка"  = "targets/$sid"
-    "Адреси доставки"            = "addresses/$sid"
-    "Контактні особи"            = "contacts/$sid"
+
+if ($SaveReport) {
+    $to = (Get-Date).ToString("dd.MM.yyyy"); $from = (Get-Date).AddDays(-90).ToString("dd.MM.yyyy")
+    $dir = Join-Path (Split-Path $PSScriptRoot) ".local"
+    New-Item -ItemType Directory -Force $dir | Out-Null
+    $file = Join-Path $dir "order_report_logistics.json"
+    for ($try = 1; ; $try++) {
+        Write-Host "Завантажую звіт, це може тривати до двох хвилин..."
+        try {
+            $r = Invoke-WebRequest -UseBasicParsing -Uri "$Api/report/order_report_logistics/$sid`?date_from=$from&date_to=$to" -TimeoutSec 180
+            $bytes = $r.RawContentStream.ToArray()
+        } catch { Write-Host "Не вдалося: $($_.Exception.Message)"; break }
+        $text = [Text.Encoding]::UTF8.GetString($bytes)
+        if ($text -match '"error_code"\s*:\s*"?54\b' -and $try -lt 6) {
+            Write-Host "Brain віддає цей звіт раз на 5 хвилин. Повторю за хвилину, вікно не закривайте."
+            Start-Sleep -Seconds 60; continue
+        }
+        if ($text -match '"error_code"\s*:\s*"?(\d+)') { Write-Host "Brain відповів помилкою $($Matches[1])."; break }
+        [IO.File]::WriteAllBytes($file, $bytes)
+        Write-Host "ГОТОВО: збережено $($bytes.Length) байтів у $file"
+        break
+    }
+    $null = Invoke-Brain POST "logout/$sid" @{}
+    exit 0
 }
-$denied = @(); $failed = @()
+
+$to = (Get-Date).ToString("dd.MM.yyyy"); $from = (Get-Date).AddDays(-30).ToString("dd.MM.yyyy")
+$period = "date_start=$from&date_finish=$to"
+$checks = [ordered]@{
+    "Замовлення за 30 днів"        = "orders/$sid`?limit=1&$period"
+    "Замовлення без фільтрів"      = "orders/$sid"
+    "  чернетки"                   = "orders/$sid`?type=new&limit=1&$period"
+    "  рахунки"                    = "orders/$sid`?type=invoice&limit=1&$period"
+    "  бронь"                      = "orders/$sid`?type=reserved&limit=1&$period"
+    "  відвантаження"              = "orders/$sid`?type=ordered&limit=1&$period"
+    "  відвантаження, передоплата" = "orders/$sid`?type=prepaid&limit=1&$period"
+    "Звіт: резерви"                = "report/reserves/$sid"
+    "Звіт: замовлення, логістика"  = "report/order_report_logistics/$sid"
+    "Звіт: залишки відвантажень"   = "report/shipment_balance_short/$sid"
+    "Звіт: безготівка"             = "report/payments/$sid"
+    "Кошик"                        = "order/$sid"
+    "Каталог"                      = "categories/$sid"
+    "Пункти видачі та доставка"    = "targets/$sid"
+    "Адреси доставки"              = "addresses/$sid"
+    "Контактні особи"              = "contacts/$sid"
+}
+$denied = @(); $failed = @(); $ordersOpen = $false
 foreach ($name in $checks.Keys) {
     $r = Invoke-Brain GET $checks[$name] $null
-    if ("$($r.status)" -ne "1") {
-        if ("$($r.error_code)" -eq "34") { $denied += $name } elseif ("$($r.error_code)" -ne "54") { $failed += $name }
-    }
-    Write-Host ("  {0,-27} {1}" -f $name, (Format-Result $r))
+    if ("$($r.status)" -eq "1") {
+        if ($checks[$name].StartsWith("orders/")) { $ordersOpen = $true }
+    } elseif ("$($r.error_code)" -eq "34") { $denied += $name.Trim()
+    } elseif ("$($r.error_code)" -notin "37", "54") { $failed += $name.Trim() }
+    Write-Host ("  {0,-29} {1}" -f $name, (Format-Result $r))
 }
 $null = Invoke-Brain POST "logout/$sid" @{}
 
 Write-Host ""
 if ($denied) {
-    Write-Host "Brain не дає цьому користувачу доступу до: $($denied -join ', ')."
-    Write-Host "Потрібен статус «Адміністратор» на порталі. Його може надати адміністратор вашої компанії або менеджер Brain."
+    Write-Host "Brain не дає доступу до: $($denied -join ', ')."
+    if (-not $ordersOpen) {
+        Write-Host "Перевірте роль у кабінеті opt.brain.com.ua, вкладка «Користувачі»: потрібна «Адміністратор»."
+        Write-Host "Якщо роль уже така, причину треба уточнити в Brain: support_b2b@brain.ua або ваш менеджер."
+    }
 }
-if ($failed) {
-    Write-Host "Не вдалося перевірити: $($failed -join ', '). Спробуйте ще раз."
-}
-if (-not $denied -and -not $failed) {
-    Write-Host "Усі перевірені розділи доступні."
-}
-Write-Host "Brain дозволяє один тип звіту раз на 5 хвилин, тож звіт з резервів у додатку може бути тимчасово недоступний."
-Write-Host "Пароля в цьому результаті немає, його можна надіслати."
+if ($failed) { Write-Host "Не вдалося перевірити: $($failed -join ', '). Спробуйте ще раз." }
+if (-not $denied -and -not $failed) { Write-Host "Усі перевірені розділи доступні." }
+Write-Host "Brain дозволяє один тип звіту раз на 5 хвилин, тож перевірені звіти в додатку можуть бути тимчасово недоступні."
+Write-Host "Пароля й самих даних у цьому результаті немає, його можна надіслати."

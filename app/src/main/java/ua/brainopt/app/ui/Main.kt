@@ -57,6 +57,7 @@ fun Root(vm: MainViewModel) {
                 when (screen) {
                     null -> Home(vm)
                     is Screen.OrderDetail -> OrderDetailScreen(vm, screen.id)
+                    is Screen.ReportOrderDetail -> ReportOrderScreen(vm, screen.number)
                     is Screen.ProductDetail -> ProductScreen(vm, screen.id)
                     is Screen.Report -> ReportScreen(vm, screen.type)
                     Screen.Checkout -> CheckoutScreen(vm)

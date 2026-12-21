@@ -227,8 +227,11 @@ class BrainApi(
     // Звіти
 
     suspend fun reportHtml(type: ReportType, from: String, to: String): String {
-        val (raw, json) = raw("report/${type.api}", mapOf("date_from" to from, "date_to" to to, "file_type" to "html"), null)
-        return json?.str("result") ?: raw.bytes.toString(Charsets.UTF_8)
+        val (raw, json) = raw("report/${type.api}", mapOf("date_from" to from, "date_to" to to), null)
+        if (json == null) return raw.bytes.toString(Charsets.UTF_8)
+        // У документації поле зветься result, а насправді Brain віддає звіт у полі report.
+        val field = listOf("report", "result").firstOrNull(json::has) ?: throw ApiException(37, errorText(37, ""))
+        return json.str(field)
     }
 
     suspend fun reportXls(type: ReportType, from: String, to: String): ByteArray {
@@ -242,8 +245,8 @@ class BrainApi(
             6, 58 -> "Неправильний логін або пароль"
             7 -> "Користувача заблоковано"
             23, 53 -> "Товар не знайдено або він недоступний"
-            34 -> "Brain не дає вашому користувачу доступу до цих даних. Потрібен статус «Адміністратор» на порталі opt.brain.com.ua: " +
-                "його може надати адміністратор вашої компанії або менеджер Brain."
+            34 -> "Brain не дає доступу до цих даних через API. Перевірте роль у кабінеті opt.brain.com.ua, вкладка «Користувачі»: " +
+                "потрібна «Адміністратор». Якщо вона вже є, зверніться до менеджера Brain або на support_b2b@brain.ua."
             35, 50 -> "Неправильна дата"
             36 -> "Завеликий період. Для звітів максимум 92 дні."
             37 -> "Brain не зміг сформувати дані"

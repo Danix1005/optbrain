@@ -1,7 +1,8 @@
 // Тестовий сервер, що імітує API Brain: node tools/mock-server.js
 // Дані вигадані. Дозволяє перевіряти дії без реальних замовлень.
-// Логін test, пароль test: повний доступ. Логін limited, пароль test: користувач без статусу «Адміністратор»,
-// якому Brain на список замовлень відповідає помилкою 34, а каталог, кошик і доставку показує.
+// Логін test, пароль test: повний доступ. Логін limited, пароль test: користувач,
+// якому Brain на список замовлень і більшість звітів відповідає помилкою 34, а каталог, кошик, доставку
+// і звіт «Замовлення (логістика)» показує.
 const http = require('http');
 const pad = n => String(n).padStart(2, '0');
 const day = (shift = 0) => { const d = new Date(Date.now() + shift * 864e5); return d; };
@@ -57,7 +58,7 @@ http.createServer((req, res) => {
     const user = sessions[s.pop()];
     if (!user) return err(5, 'Session identifier is outdate');
     if (s[0] === 'logout') { delete sessions[u.pathname.split('/').pop()]; return ok('1'); }
-    if (user === 'limited' && s[0] === 'orders') return err(34, 'Not enough permissions. Connect to administrator.');
+    if (user === 'limited' && (s[0] === 'orders' || s[0] === 'report' && s[1] !== 'order_report_logistics')) return err(34, 'Not enough permissions. Connect to administrator.');
     const page = list => { const o = +q.get('offset') || 0; return { list: list.slice(o, o + (+q.get('limit') || 100)), count: list.length }; };
     const find = id => orders.find(o => o.orderID === id);
     const key = s.join('/');
@@ -89,7 +90,10 @@ http.createServer((req, res) => {
     if (key === 'currencies') return ok([{ currencyID: 1, name: 'грн б/н', value: '42.5' }, { currencyID: 2, name: 'грн нал', value: '42' }]);
     if (s[0] === 'report') { if (Date.now() - (reportAt[s[1]] || 0) < 3e5) return err(54); reportAt[s[1]] = Date.now();
       if (q.get('file_type') === 'xls') { res.setHeader('Content-Type', 'application/vnd.ms-excel'); return res.end('mock xls'); }
-      return ok(`<h3>Звіт ${s[1]}</h3><table><tr><th>Дата</th><th>Документ</th><th>Одержувач</th><th>Сума, грн</th></tr>${Array.from({ length: 25 }, (_, i) => `<tr><td>${dmy(day(-i))}</td><td>TTN-${1000 + i}</td><td>Тестовий одержувач</td><td>${(i * 731.5 + 100).toFixed(2)}</td></tr>`).join('')}</table>`); }
+      // Справжній API кладе звіт у report, хоча в документації написано result.
+      const report = html => res.end(JSON.stringify({ status: 1, report: html }));
+      if (s[1] === 'order_report_logistics') return report(require('./mock-report')());
+      return report(`<h3>Звіт ${s[1]}</h3><table><tr><th>Дата</th><th>Документ</th><th>Одержувач</th><th>Сума, грн</th></tr>${Array.from({ length: 25 }, (_, i) => `<tr><td>${dmy(day(-i))}</td><td>TTN-${1000 + i}</td><td>Тестовий одержувач</td><td>${(i * 731.5 + 100).toFixed(2)}</td></tr>`).join('')}</table>`); }
     err(48);
   });
 }).listen(8099, '127.0.0.1', () => console.log('mock on 8099'));

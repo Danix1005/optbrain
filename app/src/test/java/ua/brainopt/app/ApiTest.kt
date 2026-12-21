@@ -88,6 +88,19 @@ class ApiTest {
         assertEquals("/orders/s?type=ordered&date_start=01.12.2026&date_finish=20.12.2026&limit=50&offset=0", path())
     }
 
+    @Test fun reportIsReadFromEitherField() = test {
+        reply("""{"status":1,"result":"s"}""")
+        reply("""{"status":1,"report":"<b>справжній</b>"}""")
+        assertEquals("<b>справжній</b>", api.reportHtml(ReportType.Reserves, "01.12.2026", "20.12.2026"))
+        server.takeRequest()
+        assertEquals("/report/reserves/s?date_from=01.12.2026&date_to=20.12.2026", path())
+        reply("""{"status":1,"result":"<b>за документацією</b>"}""")
+        assertEquals("<b>за документацією</b>", api.reportHtml(ReportType.Reserves, "a", "b"))
+        // Відповідь без звіту не можна показувати як «даних немає».
+        reply("""{"status":1}""")
+        try { api.reportHtml(ReportType.Reserves, "a", "b"); fail() } catch (e: ApiException) { assertEquals(37, e.code) }
+    }
+
     @Test fun xlsErrorIsReportedAndBinaryPasses() = test {
         reply("""{"status":1,"result":"s"}""")
         reply("""{"status":0,"error_code":54,"error_message":"x"}""")
