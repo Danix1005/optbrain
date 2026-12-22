@@ -22,6 +22,7 @@ import kotlinx.coroutines.withTimeoutOrNull
 import org.json.JSONArray
 import org.json.JSONException
 import org.json.JSONObject
+import org.jsoup.Jsoup
 import java.io.IOException
 import java.math.BigDecimal
 import java.net.SocketTimeoutException
@@ -35,8 +36,7 @@ class SiteLoginException : Exception("Сайт Brain просить увійти
 class SiteException(message: String) : Exception(message)
 
 /**
- * Журнал замовлень сайту opt.brain.com.ua. Звідси додаток лише читає: єдина адреса, яку він відкриває сам, це
- * GET /get_orders. Дії над замовленнями користувач виконує на самому сайті.
+ * Журнал замовлень сайту opt.brain.com.ua. Звідси додаток лише читає: GET /get_orders. Дії над замовленнями користувач виконує на самому сайті.
  */
 object SiteOrders {
     const val PAGE = 10
@@ -118,6 +118,20 @@ object SiteReports {
     }
 
     private const val CHANGED = "Сайт Brain змінив вигляд звітів, і додаток не може їх прочитати. Перевірте, чи є оновлення додатка."
+}
+
+/** Картка товару на сайті: звідси беремо лише термін доставки, якого API для звичайного користувача не дає. Лише читання. */
+object SiteProducts {
+    fun path(id: String) = "get_product/$id?lang=ua"
+
+    fun parse(text: String): Delivery.Known {
+        val p = try { JSONObject(text).optJSONObject("product") } catch (e: JSONException) { null }
+        // Без цих полів товар здавався б недоступним, хоч насправді термін просто невідомий.
+        if (p == null || !p.has("delivery_time_self") || !p.has("delivery_time_home")) throw SiteException("Сайт Brain не показав термін доставки.")
+        return Delivery.Known(time(p.str("delivery_time_self")), time(p.str("delivery_time_home")))
+    }
+
+    private fun time(html: String) = Jsoup.parse(html).text().trim().takeUnless { it == "-" || it.startsWith("недоступ", true) }.orEmpty()
 }
 
 object Site {

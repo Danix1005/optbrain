@@ -20,9 +20,11 @@ import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.*
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.lifecycle.compose.LifecycleResumeEffect
 import coil.compose.AsyncImage
 import com.composables.icons.lucide.*
 import ua.brainopt.app.*
+import java.time.format.DateTimeFormatter
 
 @Composable
 fun CatalogTab(vm: MainViewModel) {
@@ -115,11 +117,23 @@ fun ProductScreen(vm: MainViewModel, id: String) {
     val step = p?.packSize?.coerceAtLeast(1) ?: 1
     var qty by remember(step) { mutableIntStateOf(step) }
     val inCart = vm.cart.firstOrNull { it.productId == id }?.quantity ?: 0
+    // Без сайту наявність прийде разом із карткою товару.
+    // Додаток могли згорнути на кілька годин, тому перевіряємо щоразу, коли екран знову видно.
+    LifecycleResumeEffect(id, vm.siteOn) {
+        if (vm.siteOn || vm.delivery[id] != null) vm.loadDelivery(listOf(id), first = true)
+        onPauseOrDispose { }
+    }
+    DisposableEffect(id) { onDispose { vm.doubtful = null } }
+    val gone = (vm.delivery[id] as? Delivery.Known)?.gone == true
+    vm.doubtful?.takeIf { it.first.id == id }?.let { (product, n) ->
+        Confirm("Схоже, товару немає", "Brain не показує його ні на складах, ні в очікуваних поставках. Усе одно додати в кошик?", "Додати",
+            { vm.doubtful = null }) { vm.addToCart(product, n, sure = true) }
+    }
     SubScreen(p?.code ?: "Товар", vm::back, actions = { CartButton(vm) }, bottom = {
         if (p != null && p.buyable) BottomActions {
-            QuantityStepper(qty, step, !vm.busy) { qty = it }
-            Button({ vm.addToCart(p, qty) }, Modifier.weight(1f), enabled = !vm.busy) {
-                ActionLabel(Lucide.ShoppingCart, if (inCart > 0) "Додати ще" else "У кошик")
+            if (!gone) QuantityStepper(qty, step, !vm.busy) { qty = it }
+            Button({ vm.addToCart(p, qty) }, Modifier.weight(1f), enabled = !vm.busy && !gone) {
+                if (gone) Text("Немає в наявності") else ActionLabel(Lucide.ShoppingCart, if (inCart > 0) "Додати ще" else "У кошик")
             }
         }
     }) { pad ->
@@ -135,6 +149,7 @@ fun ProductScreen(vm: MainViewModel, id: String) {
                     Muted("Артикул ${p.articul}", Modifier.padding(top = 4.dp))
                 }
                 item { PricePanel(p, inCart) }
+                if (p.buyable) item { DeliveryPanel(vm, id) }
                 if (p.options.isNotEmpty()) item {
                     Panel { Heading("Характеристики"); Spacer(Modifier.height(6.dp)); p.options.forEach { Fact(it.first, it.second) } }
                 }
@@ -162,9 +177,88 @@ private fun PricePanel(p: Product, inCart: Int) = Panel {
     }
 }
 
+private const val PICKUP = "Самовивіз"
+private const val COURIER = "Доставка"
+
+private const val SITE_TIME = "Точний термін показує лише сайт Brain. Увійдіть, щоб бачити."
+
+/** Те, що про товар знає API: без терміну для користувача, тому обережніше, ніж слова сайту. */
+private fun Delivery.Stock.text() = when {
+    gone -> "Схоже, немає в наявності"
+    count > 0 -> "Є на складах Brain"
+    else -> "Очікується ${expected!!.format(STOCK_TIME)}"
+}
+private val STOCK_TIME = DateTimeFormatter.ofPattern("dd.MM, HH:mm")
+
+/** Термін доставки на екрані товару. */
+@Composable
+private fun DeliveryPanel(vm: MainViewModel, id: String) {
+    val d = vm.delivery[id]
+    val c = MaterialTheme.colorScheme
+    val signIn = d !is Delivery.Known && !vm.siteOn
+    Panel(onClick = when {
+        signIn -> { { vm.open(Screen.Site(journal = false)) } }
+        d is Delivery.Stock || d == Delivery.Failed -> { { vm.retryDelivery(id) } }
+        else -> null
+    }) {
+        val gone = d?.gone == true
+        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+            IconTile(if (gone) Lucide.PackageX else Lucide.Truck, if (gone) c.error else SHIPPING, 36.dp)
+            Column(Modifier.weight(1f)) {
+                Heading(when (d) { is Delivery.Known -> if (gone) "Немає в наявності" else "Термін доставки"; is Delivery.Stock -> d.text(); else -> "Термін доставки" })
+                when {
+                    d is Delivery.Known -> if (gone) Muted("Зараз Brain не може відвантажити цей товар.")
+                    signIn -> Muted(SITE_TIME)
+                    d is Delivery.Stock || d == Delivery.Failed -> Muted("Не вдалося дізнатися термін. Торкніться, щоб повторити.")
+                    else -> Muted("Дізнаємося…")
+                }
+            }
+            if (signIn) Chevron()
+        }
+        if (d is Delivery.Known && !gone) Column(Modifier.padding(top = 6.dp)) { Fact(PICKUP, d.pickup.ifEmpty { "недоступний" }); Fact(COURIER, d.courier.ifEmpty { "недоступна" }) }
+    }
+}
+
+/** Термін доставки в рядку кошика. */
+@Composable
+private fun DeliveryLine(vm: MainViewModel, id: String) {
+    val d = vm.delivery[id] ?: return
+    val c = MaterialTheme.colorScheme
+    val text = when (d) {
+        is Delivery.Known -> if (d.gone) "Немає в наявності" else listOf(PICKUP to d.pickup, COURIER to d.courier).filter { it.second.isNotEmpty() }
+            .joinToString("\n") { (k, v) -> "$k: $v" }
+        is Delivery.Stock -> d.text()
+        Delivery.Failed -> "Термін доставки невідомий"
+        Delivery.Loading -> "Дізнаємося термін доставки…"
+    }
+    Row(Modifier.padding(bottom = 8.dp), Arrangement.spacedBy(8.dp)) {
+        Icon(if (d.gone) Lucide.PackageX else Lucide.Truck, null, Modifier.padding(top = 2.dp).size(16.dp), tint = if (d.gone) c.error else SHIPPING)
+        Text(text, color = if (d.gone) c.error else c.onSurfaceVariant, style = MaterialTheme.typography.bodyMedium)
+    }
+}
+
+/** Товари кошика, яких зараз немає в наявності. */
+private fun MainViewModel.gone() = cart.filter { delivery[it.productId]?.gone == true }
+
+private fun goods(n: Int) = "$n ${if (n % 10 == 1 && n % 100 != 11) "товар" else if (n % 10 in 2..4 && n % 100 !in 12..14) "товари" else "товарів"}"
+
+/** Про що попередити перед створенням замовлення. */
+private fun MainViewModel.warnings() = listOf(
+    "Немає в наявності" to gone().size,
+    "Наявність не перевірено" to cart.count { row -> delivery[row.productId].let { it == null || it == Delivery.Loading || it == Delivery.Failed } },
+    "Зникли з кошика й не ввійдуть у замовлення" to cartMissing.size,
+    "Повернуто додатком (перевірте, чи ще не замовлено)" to returned.size,
+    "Схоже, уже замовлено раніше" to repeated.size,
+).filter { it.second > 0 }.joinToString("") { (text, n) -> "\n\n$text: ${goods(n)}." }
+
 @Composable
 fun CartScreen(vm: MainViewModel) {
-    LaunchedEffect(Unit) { vm.loadCart() }
+    // Поки користувач був у браузері, сайт міг змінити кошик.
+    LifecycleResumeEffect(Unit) { vm.loadCart(); onPauseOrDispose { } }
+    val gone = vm.gone()
+    val returned = vm.returned
+    val repeated = vm.repeated
+    LaunchedEffect(vm.siteOn) { vm.loadDelivery(vm.cart.map { it.productId }) }
     var clearing by remember { mutableStateOf(false) }
     SubScreen("Кошик", vm::back, actions = {
         if (vm.cart.isNotEmpty()) IconButton({ clearing = true }, enabled = !vm.busy) { Icon(Lucide.Trash2, "Очистити кошик") }
@@ -178,23 +272,67 @@ fun CartScreen(vm: MainViewModel) {
         }
     }) { pad ->
         Refreshable(vm.cartLoading, vm.cart.isNotEmpty(), vm::loadCart, Modifier.padding(pad).fillMaxSize()) {
-            LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(16.dp, 4.dp, 16.dp, 24.dp),
+            val list = rememberLazyListState()
+            // Попередження з'являються над товарами, тож без цього лишилися б поза екраном.
+            LaunchedEffect(gone.isEmpty(), vm.cartMissing.isEmpty(), returned.isEmpty(), repeated.isEmpty()) { if (list.firstVisibleItemIndex <= 1) list.scrollToItem(0) }
+            LazyColumn(Modifier.fillMaxSize(), list, contentPadding = PaddingValues(16.dp, 4.dp, 16.dp, 24.dp),
                 verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                if (vm.cart.isNotEmpty() && !vm.siteOn) item {
+                    Group { LinkRow(Lucide.Truck, "Показати термін доставки", "Увійдіть на сайт Brain: його показує лише сайт", SHIPPING) { vm.open(Screen.Site(journal = false)) } }
+                }
+                if (vm.cartMissing.isNotEmpty()) item {
+                    AskPanel(vm, "Ці товари зникли з кошика", vm.cartMissing.map { it.id to it.quantity },
+                        "Їх прибрав сайт, не прийняв Brain, або з ними вже створено замовлення. Перевірте список замовлень, перш ніж повертати.",
+                        "Забути", { vm.resolveMissing(false) }, "Повернути") { vm.resolveMissing(true) }
+                }
+                if (returned.isNotEmpty()) item {
+                    AskPanel(vm, "Додаток повернув у кошик", returned.map { it.id to it.quantity },
+                        "Ці товари зникли з кошика Brain. Зазвичай їх прибирає сайт. Але якщо ви їх уже замовили на сайті чи з іншого телефона, приберіть.",
+                        "Прибрати", { vm.removeFromCart(vm.cart.filter { row -> returned.any { it.id == row.productId } }) }, "Залишити", vm::keepReturned)
+                }
+                if (repeated.isNotEmpty()) item {
+                    AskPanel(vm, "Схоже, це вже замовлено", repeated.map { it.productId to it.quantity },
+                        "Ці товари були в замовленні, яке ви створювали в додатку. Перевірте список замовлень. Якщо вони там є, приберіть їх тут і в «Поточному замовленні» на сайті, інакше сайт знову покладе їх у кошик.",
+                        "Прибрати", { vm.removeFromCart(repeated) }, "Залишити", vm::keepRepeated)
+                }
+                if (gone.isNotEmpty()) item {
+                    Panel {
+                        Text("Немає в наявності: ${goods(gone.size)}", color = MaterialTheme.colorScheme.error, fontWeight = FontWeight.SemiBold)
+                        Muted("Поки товару немає на складах, Brain його не відвантажить.", Modifier.padding(vertical = 4.dp))
+                        OutlinedButton({ vm.removeFromCart(gone) }, Modifier.fillMaxWidth(), enabled = !vm.busy) { ActionLabel(Lucide.Trash2, "Прибрати з кошика") }
+                    }
+                }
                 items(vm.cart, key = { it.productId }) { CartRow(vm, it) }
+                if (vm.cart.isNotEmpty()) item {
+                    Muted("Сайт Brain у кожному браузері має власне «Поточне замовлення» і доданого тут не показує. Додаток береже ці товари й повертає, якщо сайт їх прибрав. Товари, додані на сайті, змінюйте теж на сайті.",
+                        Modifier.padding(4.dp, 4.dp))
+                }
                 val error = vm.cartError
                 when {
                     error != null -> item { Notice("Не вдалося завантажити кошик", error, "Повторити", Lucide.TriangleAlert, vm::loadCart) }
                     vm.cart.isNotEmpty() -> Unit
                     vm.cartLoaded && !vm.cartLoading -> item {
-                        Notice("Кошик порожній", "Кошик спільний із сайтом opt.brain.com.ua.", "Відкрити каталог", Lucide.ShoppingCart) { vm.show(Tab.Catalog) }
+                        Notice("Кошик порожній", "Знайдіть товар у каталозі за назвою, артикулом або кодом.", "Відкрити каталог", Lucide.ShoppingCart) { vm.show(Tab.Catalog) }
                     }
                     else -> item { Loading() }
                 }
             }
         }
     }
-    if (clearing) Confirm("Очистити кошик?", "Усі товари (${vm.cart.size}) буде видалено з кошика, також і на сайті.", "Очистити",
+    if (clearing) Confirm("Очистити кошик?", "Буде видалено: ${goods(vm.cart.size)}. Додані на сайті приберіть і там, інакше сайт їх поверне.", "Очистити",
         { clearing = false }, vm::clearCart)
+}
+
+/** Товари кошика, про які має вирішити користувач. */
+@Composable
+private fun AskPanel(vm: MainViewModel, title: String, items: List<Pair<String, Int>>, text: String, no: String, onNo: () -> Unit, yes: String, onYes: () -> Unit) = Panel {
+    Heading(title)
+    items.forEach { (id, n) -> Text("${vm.names[id]?.name ?: "Товар $id"}, $n шт.", Modifier.padding(top = 6.dp), style = MaterialTheme.typography.bodyMedium) }
+    Muted(text, Modifier.padding(vertical = 8.dp))
+    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        OutlinedButton(onNo, Modifier.weight(1f), enabled = !vm.busy) { Text(no) }
+        FilledTonalButton(onYes, Modifier.weight(1f), enabled = !vm.busy) { Text(yes) }
+    }
 }
 
 @Composable
@@ -202,6 +340,7 @@ private fun CartRow(vm: MainViewModel, i: CartItem) = Panel {
     Text(vm.names[i.productId]?.name ?: i.articul, Modifier.clickable { vm.open(Screen.ProductDetail(i.productId)) },
         maxLines = 3, overflow = TextOverflow.Ellipsis)
     Muted("${i.code} · ${if (i.blocked) "недоступно для купівлі" else money(i.priceUah, "UAH")}", Modifier.padding(vertical = 4.dp))
+    DeliveryLine(vm, i.productId)
     Row(verticalAlignment = Alignment.CenterVertically) {
         QuantityStepper(i.quantity, 1, !vm.busy) { vm.setQuantity(i, it) }
         Text(money(i.priceUah * i.quantity.toBigDecimal(), "UAH"), Modifier.weight(1f).padding(horizontal = 8.dp),
@@ -284,6 +423,7 @@ fun CheckoutScreen(vm: MainViewModel) {
     val t = target
     if (confirming && t != null) Confirm("Створити замовлення?", "${vm.cart.sumOf { it.quantity }} шт. на ${money(total, currency)}\n${t.name}\n" +
         (address?.address ?: if (addresses.isNotEmpty()) "Увага: адресу доставки не вказано." else "") +
+        vm.warnings() +
         if (vm.fromSite) "\n\n$ACTIONS_ON_SITE" else if (vm.ordersDenied) "\n\n$ORDERS_ON_SITE" else "",
         "Створити", { confirming = false }) { vm.checkout(currency, t, address, contact, comment.trim()) }
 }

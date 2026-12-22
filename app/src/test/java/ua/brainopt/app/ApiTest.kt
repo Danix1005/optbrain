@@ -12,6 +12,7 @@ import org.junit.Assert.*
 import org.junit.Before
 import org.junit.Test
 import java.math.BigDecimal
+import java.time.LocalDateTime
 
 class ApiTest {
     private val server = MockWebServer()
@@ -123,5 +124,17 @@ class ApiTest {
             "available":{"1":3,"2":1},"non_returnable":1,"is_archive":false}"""))
         assertEquals("101", p.id); assertEquals(4, p.available)
         assertTrue(p.nonReturnable); assertFalse(p.archive); assertTrue(p.buyable)
+        // Без stocks_expected не можна сказати, що товару немає.
+        assertNull(p.stock)
+    }
+
+    @Test fun stockIsKnownOnlyFromProductCard() {
+        fun stock(fields: String) = Product.parse(JSONObject("""{"productID":1$fields}""")).stock
+        assertNull(stock(""))
+        assertTrue(stock(""","available":[],"stocks_expected":[]""")!!.gone)
+        stock(""","available":[],"stocks_expected":{"19":"2026-12-25 05:30:00","29":"2026-12-23 14:00:00"}""")!!.run {
+            assertFalse(gone); assertEquals(LocalDateTime.of(2026, 12, 23, 14, 0), expected)
+        }
+        stock(""","available":{"1":2,"58":3},"stocks_expected":[]""")!!.run { assertFalse(gone); assertEquals(5, count) }
     }
 }

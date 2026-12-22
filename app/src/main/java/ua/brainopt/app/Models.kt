@@ -3,6 +3,7 @@ package ua.brainopt.app
 import org.json.JSONArray
 import org.json.JSONObject
 import java.math.BigDecimal
+import java.time.LocalDateTime
 import java.math.RoundingMode
 import java.text.DecimalFormat
 import java.text.DecimalFormatSymbols
@@ -92,12 +93,17 @@ data class Product(
     val description: String, val price: BigDecimal, val priceUah: BigDecimal, val retailUah: BigDecimal,
     val warranty: String, val image: String, val largeImage: String, val archive: Boolean,
     val nonReturnable: Boolean, val packSize: Int, val available: Int?, val options: List<Pair<String, String>>,
+    /** Є лише в картці товару: у списку Brain наявності не віддає. */
+    val stock: Delivery.Stock? = null,
 ) {
     val buyable get() = price.signum() > 0 || priceUah.signum() > 0
 
     companion object {
         fun parse(o: JSONObject): Product {
-            val stock = o.optJSONObject("available")?.let { a -> a.keys().asSequence().sumOf { a.int(it) } }
+            // Коли товару немає, замість об'єкта «склад: кількість» приходить порожній масив.
+            val available = o.optJSONObject("available")?.let { a -> a.keys().asSequence().sumOf { a.int(it) } }
+            val expected = o.optJSONObject("stocks_expected")?.let { a -> a.keys().asSequence().mapNotNull { stockTime(a.str(it)) }.toList() }.orEmpty()
+            val stock = if (o.has("available") && o.has("stocks_expected")) Delivery.Stock(available ?: 0, expected.minOrNull()) else null
             return Product(
                 id = o.str("productID"), code = o.str("product_code"), articul = o.str("articul"),
                 name = o.str("name"), brief = o.str("brief_description"), description = o.str("description"),
@@ -105,13 +111,15 @@ data class Product(
                 retailUah = o.dec("retail_price_uah").takeIf { it.signum() > 0 } ?: o.dec("recommendable_price"),
                 warranty = o.str("warranty"), image = o.str("medium_image"), largeImage = o.str("large_image"),
                 archive = o.flag("is_archive"), nonReturnable = o.flag("non_returnable"),
-                packSize = o.int("quantity_package_sale"), available = stock,
+                packSize = o.int("quantity_package_sale"), available = available, stock = stock,
                 options = o.optJSONArray("options")?.objects().orEmpty().map { it.str("name") to it.str("value") }
                     .filter { it.second.isNotBlank() },
             )
         }
     }
 }
+
+private fun stockTime(s: String) = runCatching { LocalDateTime.parse(s.trim().replace(' ', 'T')) }.getOrNull()
 
 data class ProductPage(val list: List<Product>, val total: Int)
 
@@ -123,6 +131,28 @@ data class CartItem(
     val price: BigDecimal, val priceUah: BigDecimal, val comment: String,
 ) {
     val blocked get() = price.signum() == 0 && priceUah.signum() == 0
+}
+
+/** Коли товар можна отримати. */
+sealed interface Delivery {
+    val readAt: Long get() = 0
+    /** Наявність змінюється протягом дня, тож довго не зберігаємо. */
+    val fresh get() = System.currentTimeMillis() - readAt < 10 * 60_000
+    /** Товару немає в наявності. */
+    val gone get() = false
+
+    data object Loading : Delivery
+    data object Failed : Delivery
+
+    /** Тексти сайту Brain для пункту видачі й служби доставки користувача, наприклад «23.12, після 18:25». Порожні: товару немає. */
+    data class Known(val pickup: String, val courier: String, override val readAt: Long = System.currentTimeMillis()) : Delivery {
+        override val gone get() = pickup.isBlank() && courier.isBlank()
+    }
+
+    /** З API, коли сайт недоступний: лише кількість на складах Brain і час найближчої поставки, без терміну для користувача. */
+    data class Stock(val count: Int, val expected: LocalDateTime?, override val readAt: Long = System.currentTimeMillis()) : Delivery {
+        override val gone get() = count <= 0 && expected == null
+    }
 }
 
 data class Category(val id: String, val parent: String, val real: String, val name: String) {

@@ -1,5 +1,6 @@
 // Імітація сайту opt.brain.com.ua для mock-server.js: сторінка входу, журнал і GET /get_orders. Дані вигадані.
-// Логін і пароль сайту: test / test. Звіти: GET /get_report (картка клієнта з mock-card.js). Керування під час перевірки:
+// Логін і пароль сайту: test / test. Звіти: GET /get_report (картка клієнта з mock-card.js).
+// Термін доставки: GET /get_product/ID, кожного сьомого товару немає в наявності. Керування під час перевірки:
 //   /mock-site/expire             завершує сеанс
 //   /mock-site/check?on=1         «перевірка браузера» (403), сторінка якої сама себе перезавантажує; ?on=0 вимикає
 //   /mock-site/broken?as=html     замість замовлень звичайна сторінка; ?as=redirect перенаправляє на головну; ?as= вимикає
@@ -16,7 +17,8 @@ const parse = s => { const [d, m, y] = s.split('.').map(Number); return new Date
 const page = (title, body) => `<!DOCTYPE html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>${title}</title></head><body>${body}</body></html>`;
 const status = { new: '34', invoice: '9', reserved: '11', ordered: '14', prepaid: '16' };
 const exit = '<a href="/dealer/logout">Вихід</a>';
-let sessions = new Set(), check = false, broken = '';
+// Сеанс -> власний кошик цього входу.
+let sessions = new Map(), check = false, broken = '';
 
 /** Замовлення у вигляді, який віддає сайт: інші назви полів, назви товарів усередині, числа рядками. */
 function siteOrder(o, products) {
@@ -31,14 +33,15 @@ function siteOrder(o, products) {
 }
 
 /** Повертає true, якщо запит стосувався сайту. */
-module.exports = (req, res, u, form, orders, products) => {
+module.exports = (req, res, u, form, orders, products, cart) => {
   const html = (code, text) => { res.statusCode = code; res.setHeader('Content-Type', 'text/html; charset=utf-8'); res.end(text); return true; };
   const go = to => { res.statusCode = 302; res.setHeader('Location', to); res.end(); return true; };
   const path = u.pathname, q = u.searchParams;
-  if (path === '/mock-site/expire') { sessions = new Set(); return html(200, 'ok'); }
+  if (path === '/mock-site/expire') { sessions = new Map(); return html(200, 'ok'); }
   if (path === '/mock-site/check') { check = q.get('on') === '1'; return html(200, 'ok'); }
   if (path === '/mock-site/broken') { broken = q.get('as') || ''; return html(200, 'ok'); }
-  if (!['/', '/orders', '/get_orders', '/get_report', '/dealer/login', '/dealer/logout'].includes(path)) return false;
+  const product = /^\/get_product\/(\d+)$/.exec(path);
+  if (!product && !['/', '/orders', '/get_orders', '/get_report', '/dealer/login', '/dealer/logout'].includes(path)) return false;
   // GET /orders/<sid> належить API, тут лише точна адреса сторінки.
   if (check) {
     res.setHeader('cf-mitigated', 'challenge');
@@ -49,15 +52,25 @@ module.exports = (req, res, u, form, orders, products) => {
     if (req.method !== 'POST') return html(200, page('Вхід', `<div style="height:900px">Вітаємо на тестовому порталі</div>
       <form method="post"><input name="username" placeholder="Логін сайту"><br><input name="password" type="password" placeholder="Пароль сайту"><br><button>Увійти на портал</button></form>`));
     if (form.get('username') !== 'test' || form.get('password') !== 'test') return go('/dealer/login');
-    const id = randomUUID(); sessions.add(id);
+    const id = randomUUID(); sessions.set(id, []);
     res.setHeader('Set-Cookie', `mocksite=${id}; Path=/; HttpOnly`); return go('/');
   }
   if (path === '/dealer/logout') { sessions.delete(sid); return go('/dealer/login'); }
   if (!sessions.has(sid)) return go('/dealer/login');
+  // Кожна сторінка сайту після завантаження записує кошик свого сеансу поверх спільного.
+  if (path === '/' || path === '/orders') cart.set(sessions.get(sid));
   if (path === '/') return html(200, page('Портал', exit + '<h1>Головна порталу</h1>'));
   if (path === '/orders') return html(200, page('Журнал', `${exit}<h1>Журнал замовлень</h1><p>Замовлень: ${orders.length}</p><button onclick="alert('Тестова дія')">Тестова дія</button>`));
   if (broken === 'redirect') return go('/');
   if (broken) return html(200, page('Оголошення', '<h1>Оголошення порталу</h1>'));
+  if (product) {
+    const p = products.find(p => p.productID == product[1]), gone = p && p.productID % 7 === 0;
+    if (!p) return html(500, '');
+    res.setHeader('Content-Type', 'application/json');
+    res.end(JSON.stringify({ status: 1, product: { product_id: p.productID, title: p.name, isarchive: false,
+      delivery_time_self: gone ? '' : p.productID % 3 ? '23.12, після 18:25' : 'В будь-який час', delivery_time_home: gone ? '' : 'за графіком Служби доставки 24.12' } }));
+    return true;
+  }
   if (path === '/get_report') {
     const type = q.get('reportType') || '';
     // Як і справжній сайт, на невідомий тип і завеликий період відповідає голим текстом.

@@ -55,6 +55,16 @@ class SiteOrdersTest {
         try { SiteOrders.parse("""{"status":0,"message":"Немає доступу"}""", 0); fail() } catch (e: SiteException) { assertEquals("Немає доступу", e.message) }
     }
 
+    @Test fun deliveryIsEmptyOnlyWhenProductIsGone() {
+        fun parse(self: String, home: String) = SiteProducts.parse("""{"status":1,"product":{"delivery_time_self":"$self","delivery_time_home":"$home"}}""")
+        parse("23.12, після 18:25", "<b>за графіком</b> 24.12").run { assertFalse(gone); assertEquals("за графіком 24.12", courier) }
+        assertFalse(parse("В будь-який час", "").gone)
+        assertTrue(parse("", "").gone); assertTrue(parse("недоступний", "-").gone)
+        // Невідомий термін не має виглядати як відсутність товару.
+        for (text in listOf("{", """{"status":0}""", """{"status":1,"product":{"delivery_time_self":""}}"""))
+            try { SiteProducts.parse(text); fail(text) } catch (e: SiteException) { assertTrue(e.message!!.isNotBlank()) }
+    }
+
     @Test fun requestMatchesSiteFilters() {
         assertEquals("get_orders?dateStart=01.12.2026&dateFinish=21.12.2026&type=&orderSearch=&subsidiaryFilter=all&sortorder=desc&page=1",
             SiteOrders.path(null, period, 0, null))

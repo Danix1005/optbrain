@@ -8,12 +8,19 @@
 # З параметром -SaveReport замість перевірки зберігає звіт «Замовлення (логістика)» за 90 днів у папку .local
 # (вона не потрапляє в git). Це зразок для розробки; у ньому є ваші замовлення, ім'я й телефон.
 #
+# З параметром -TestCart перевіряє кошик: додає 1 шт. товару, дивиться, чи видно його в новому сеансі,
+# 10 хвилин записує кожну зміну кошика й забирає товар назад.
+# Замовлень не створює. Відповіді Brain про цей товар зберігає в .local\cart-check.json, теж для розробки.
+#
 # Параметр -Password потрібен лише для автоматичних тестів; у звичайному запуску його не вказуйте.
 param(
     [string]$Login = "",
     [string]$Api = "https://api.brain.com.ua",
     [SecureString]$Password,
-    [switch]$SaveReport
+    [switch]$SaveReport,
+    [switch]$TestCart,
+    [string]$Code = "",
+    [int]$PauseSeconds = 600
 )
 
 $ErrorActionPreference = "Continue"
@@ -103,7 +110,8 @@ function Format-Result($r) {
     }
 }
 
-Write-Host "Перевірка доступу до API Brain ($Api). Нічого не змінюється."
+if ($TestCart) { Write-Host "Перевірка кошика Brain ($Api). Додам 1 шт. товару й заберу назад. Замовлень не створюю." }
+else { Write-Host "Перевірка доступу до API Brain ($Api). Нічого не змінюється." }
 if (-not $Login) { $Login = Read-Host "Логін порталу" }
 if (-not $Password) { $Password = Read-Host "Пароль порталу" -AsSecureString }
 $auth = Invoke-Brain POST "auth" @{ login = $Login.Trim(); password = (Get-Md5Hex (ConvertFrom-Secret $Password)) }
@@ -111,6 +119,98 @@ Write-Host ("Вхід: {0}" -f (Format-Result $auth))
 if ("$($auth.status)" -ne "1") { exit 1 }
 
 $sid = $auth.result
+
+if ($TestCart) {
+    if (-not $PSBoundParameters.ContainsKey("Code")) { $Code = Read-Host "Код товару, який зникав із кошика (Enter - узяти будь-який)" }
+    $log = [ordered]@{}
+    function Add-Log([string]$name, $r) { $log[$name] = $r; Write-Host ("  {0,-34} {1}" -f $name, (Format-Result $r)) }
+    # У відповіді кошика шукаємо лише наш товар: решта кошика ні на екран, ні у файл не потрапляє.
+    function Find-InCart([string]$name, [string]$session) {
+        $r = Invoke-Brain GET "order/$session" $null
+        $row = @($r.result) | Where-Object { "$($_.productID)" -eq $id } | Select-Object -First 1
+        $log[$name] = [ordered]@{ status = $r.status; error_code = $r.error_code; positions = @($r.result | Where-Object { $_ }).Count; ours = $row }
+        Write-Host ("  {0,-34} {1}" -f $name, $(if ("$($r.status)" -ne "1") { Format-Result $r } elseif ($row) { "є, $($row.quantity) шт." } else { "немає" }))
+        return [bool]$row
+    }
+    $product = if ($Code.Trim()) { Invoke-Brain GET "product/product_code/$($Code.Trim().ToUpper())/$sid" $null }
+        else { $l = Invoke-Brain GET "products/1/$sid`?limit=30" $null
+            if ("$($l.status)" -eq "1") { [pscustomobject]@{ status = 1; result = @($l.result.list | Where-Object { [double]$_.price -gt 0 })[0] } } else { $l } }
+    if ("$($product.status)" -ne "1" -or -not $product.result) { Write-Host "Товар не знайдено: $(Format-Result $product)"; $null = Invoke-Brain POST "logout/$sid" @{}; exit 1 }
+    $id = "$($product.result.productID)"
+    $keep = "productID", "product_code", "price", "price_uah", "is_archive", "stocks", "stocks_expected", "available", "self_delivery", "reservation_limit", "quantity_package_sale"
+    $log["product"] = $product.result | Select-Object $keep
+    Write-Host "Товар $($product.result.product_code)"
+    if (Find-InCart "До перевірки" $sid) {
+        Write-Host "Цей товар уже у вашому кошику, тож нічого не змінюю. Візьміть інший код."; $null = Invoke-Brain POST "logout/$sid" @{}; exit 1
+    }
+    $dir = Join-Path (Split-Path $PSScriptRoot) ".local"
+    New-Item -ItemType Directory -Force $dir | Out-Null
+    $file = Join-Path $dir "cart-check.json"
+    if (Test-Path $file) { Remove-Item $file }
+    function Save-Log { [IO.File]::WriteAllText($file, ($log | ConvertTo-Json -Depth 8), (New-Object Text.UTF8Encoding $false)) }
+    $sid2 = $null
+    try {
+        Add-Log "Додати 1 шт." (Invoke-Brain POST "order/$sid" @{ data = "[{`"productID`":`"$id`",`"quantity`":`"1`"}]" })
+        $null = Find-InCart "Той самий сеанс" $sid
+        $auth2 = Invoke-Brain POST "auth" @{ login = $Login.Trim(); password = (Get-Md5Hex (ConvertFrom-Secret $Password)) }
+        $sid2 = $auth2.result
+        $log["sameSid"] = ($sid2 -eq $sid)
+        $null = Find-InCart "Новий вхід" $sid2
+        $null = Find-InCart "Перший сеанс після нового входу" $sid
+        $stocks = Invoke-Brain GET "stocks/$sid2" $null
+        Add-Log "Склади" $stocks
+        if ("$($stocks.status)" -eq "1") {
+            $ids = (@($stocks.result) | ForEach-Object { $_.stockID }) -join ","
+            $time = Invoke-Brain GET "delivery_time/$id/$ids/$sid2" $null
+            Add-Log "Термін доставки" $time
+            # Помилка 26 на весь перелік: питаємо по одному складу, щоб побачити, які Brain приймає.
+            if ("$($time.error_code)" -eq "26") {
+                $each = [ordered]@{}
+                foreach ($st in @($stocks.result) | Select-Object -First 12) { $each["$($st.stockID)"] = Invoke-Brain GET "delivery_time/$id/$($st.stockID)/$sid2" $null }
+                $log["Термін по складах"] = $each
+                Write-Host ("  {0,-34} {1}" -f "Термін по одному складу", "відповіли $(@($each.Values | Where-Object { "$($_.status)" -eq "1" }).Count) з $($each.Count)")
+            }
+        }
+        Save-Log
+        Write-Host ""
+        # Чи є наявність у списку товарів, а не лише в картці товару.
+        $list = Invoke-Brain GET "products/$($product.result.categoryID)/$sid2`?limit=5" $null
+        $log["Список"] = @($list.result.list | Select-Object -First 5 | Select-Object $keep)
+        Save-Log
+        Write-Host "Товар лежить у кошику. Стежу $([int]($PauseSeconds / 60)) хв, потім заберу його сам. Вікно не закривайте."
+        Write-Host "Відкрийте за цей час сторінку сайту Brain: буде видно, чи зникне товар."
+        # Стежимо за кошиком і записуємо кожну зміну з часом. Файл cart-cmd.txt зі словом add або del повторює дію з цим самим товаром.
+        $changes = New-Object Collections.ArrayList
+        $log["Зміни"] = $changes
+        $cmd = Join-Path $dir "cart-cmd.txt"
+        if (Test-Path $cmd) { Remove-Item $cmd }
+        function Add-Change([string]$text) { $null = $changes.Add("$((Get-Date).ToString('HH:mm:ss')) $text"); Write-Host "  $($changes[-1])"; Save-Log }
+        $was = ""; $end = (Get-Date).AddSeconds($PauseSeconds)
+        while ((Get-Date) -lt $end) {
+            if (Test-Path $cmd) {
+                $do = "$(Get-Content $cmd -TotalCount 1)".Trim(); Remove-Item $cmd
+                if ($do -eq "add") { $done = Invoke-Brain POST "order/$sid" @{ data = "[{`"productID`":`"$id`",`"quantity`":`"1`"}]" }; Add-Change "додаю знову: $(Format-Result $done)" }
+                elseif ($do -eq "del") { $done = Invoke-Brain POST "order/delete/$sid" @{ data = "[{`"productID`":`"$id`"}]" }; Add-Change "видаляю: $(Format-Result $done)" }
+                elseif ($do -eq "stop") { break }
+            }
+            $r = Invoke-Brain GET "order/$sid" $null
+            $rows = @($r.result | Where-Object { $_ })
+            $now = if ("$($r.status)" -ne "1") { Format-Result $r } else { "позицій: $($rows.Count), цей товар: $(if ($rows | Where-Object { "$($_.productID)" -eq $id }) { 'є' } else { 'немає' })" }
+            if ($now -ne $was) { Add-Change $now; $was = $now }
+            Start-Sleep -Seconds 3
+        }
+    } finally {
+        foreach ($s in @($sid, $sid2) | Where-Object { $_ } | Select-Object -Unique) {
+            $null = Invoke-Brain POST "order/delete/$s" @{ data = "[{`"productID`":`"$id`"}]" }
+            $left = Find-InCart "Після видалення" $s
+            if ($left) { Write-Host "Увага: товар $($product.result.product_code) лишився в кошику. Видаліть його на сайті або в додатку." }
+            $null = Invoke-Brain POST "logout/$s" @{}
+        }
+        Save-Log
+    }
+    Write-Host "ГОТОВО. Пароля в результаті немає."
+    exit 0
+}
 
 if ($SaveReport) {
     $to = (Get-Date).ToString("dd.MM.yyyy"); $from = (Get-Date).AddDays(-90).ToString("dd.MM.yyyy")

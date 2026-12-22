@@ -172,13 +172,13 @@ class BrainApi(
     }
 
     /** Кількість абсолютна: наявний у кошику товар оновлюється, а не додається. */
-    suspend fun setCart(productId: String, quantity: Int, comment: String) {
-        val row = JSONObject().put("productID", productId).put("quantity", "$quantity").put("comment", comment)
-        post("order", mapOf("data" to JSONArray().put(row).toString()))
+    suspend fun setCart(items: List<OwnItem>) {
+        val rows = items.map { JSONObject().put("productID", it.id).put("quantity", "${it.quantity}").put("comment", it.comment) }
+        post("order", mapOf("data" to JSONArray(rows).toString()))
     }
 
-    suspend fun removeFromCart(productId: String) {
-        post("order/delete", mapOf("data" to JSONArray().put(JSONObject().put("productID", productId)).toString()))
+    suspend fun removeFromCart(productIds: List<String>) {
+        post("order/delete", mapOf("data" to JSONArray(productIds.map { JSONObject().put("productID", it) }).toString()))
     }
 
     suspend fun clearCart() { get("clear_cart") }

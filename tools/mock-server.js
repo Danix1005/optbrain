@@ -4,6 +4,12 @@
 // якому Brain на список замовлень і більшість звітів відповідає помилкою 34, а каталог, кошик, доставку
 // і звіт «Замовлення (логістика)» показує.
 // Сайт (вхід усередині додатка) імітує mock-site.js: логін test, пароль test.
+// Кошик, як у Brain: один на користувача API, а кожен вхід на сайт має власний список і записує його поверх. Керування:
+//   /mock/browser?put=1004:2   додає товар на сайті в «іншому браузері»; без put лише відкриває там сторінку
+//   /mock/refuse?id=1003       Brain приймає запит, але цього товару в кошик не кладе; без id вимикає
+//   /mock/lose?on=1            замовлення створюється, але відповідь губиться; ?on=0 вимикає
+//   /mock/race?put=1004:1      сайт встигає замінити кошик цим товаром за мить до наступного замовлення (один раз)
+//   /mock/password?on=1        пароль на сайті змінено: старий вхід не приймається; ?on=0 вимикає
 const http = require('http');
 const site = require('./mock-site');
 const pad = n => String(n).padStart(2, '0');
@@ -37,6 +43,12 @@ function order(kind, shift, lines, extra = {}) {
 const kinds = ['new', 'reserved', 'ordered', 'invoice', 'ordered'];
 const orders = Array.from({ length: 70 }, (_, i) => order(kinds[i % 5], -Math.floor(i / 3), [[i % 6 === 5 ? 0 : i % 6, 1 + i % 3], [(i + 7) % 24 || 1, 2]]));
 let cart = [];
+let browser = [], refused = '', lose = false, race = null, changed = false; // стан для /mock/…
+const box = { get: () => cart, set: v => { cart = v.map(c => ({ ...c })); } };
+const gone = p => p.productID % 7 === 0;
+/** Наявність Brain віддає лише в картці товару. Коли товару немає, там порожні масиви. */
+const withStock = p => ({ ...p, stocks: gone(p) ? [] : [1], available: gone(p) || p.productID % 5 === 0 ? [] : { 1: 2, 58: 3 },
+  stocks_expected: gone(p) ? [] : { 19: `${ymd(day(3)).slice(0, 10)} 05:30:00`, 29: `${ymd(day(1)).slice(0, 10)} 14:00:00` } });
 const reportAt = {};
 let session = Date.now(); // щоб після перезапуску SID не повторювались
 let sessions = {}; // SID -> логін
@@ -47,7 +59,15 @@ http.createServer((req, res) => {
     const u = new URL(req.url, 'http://x'), q = u.searchParams, f = new URLSearchParams(body);
     const s = decodeURIComponent(u.pathname).split('/').filter(Boolean);
     console.log(req.method, u.pathname + u.search, s[0] === 'auth' ? '' : body ? decodeURIComponent(body) : '');
-    if (site(req, res, u, f, orders, products)) return;
+    if (s[0] === 'mock') {
+      if (s[1] === 'browser') { if (q.get('put')) { const [productID, quantity] = q.get('put').split(':'); browser = browser.filter(c => c.productID != productID); if (+quantity) browser.push({ productID, quantity, comment: '' }); } box.set(browser); }
+      if (s[1] === 'refuse') refused = q.get('id') || '';
+      if (s[1] === 'lose') lose = q.get('on') === '1';
+      if (s[1] === 'race') { const [productID, quantity] = q.get('put').split(':'); race = [{ productID, quantity, comment: '' }]; }
+      if (s[1] === 'password') { changed = q.get('on') === '1'; sessions = {}; }
+      return res.end(JSON.stringify({ cart, orders: orders.length }));
+    }
+    if (site(req, res, u, f, orders, products, box)) return;
     const send = o => { res.setHeader('Content-Type', 'application/json'); res.end(JSON.stringify(o)); };
     const ok = (result, extra) => send({ status: 1, ...(result === undefined ? {} : { result }), ...extra });
     const err = (c, m = 'mock error') => send({ status: 0, error_code: c, error_message: m });
@@ -55,7 +75,7 @@ http.createServer((req, res) => {
     if (s[0] === 'auth') {
       const login = f.get('login');
       if (!['test', 'limited'].includes(login)) return err(58, 'Incorrect emailPhone or password');
-      if (f.get('password') !== '098f6bcd4621d373cade4e832627b4f6') return err(6, 'Incorrect login or password');
+      if (changed || f.get('password') !== '098f6bcd4621d373cade4e832627b4f6') return err(6, 'Incorrect login or password');
       const id = `sid${++session}`; sessions[id] = login; return ok(id);
     }
     const user = sessions[s.pop()];
@@ -67,12 +87,12 @@ http.createServer((req, res) => {
     const key = s.join('/');
     if (key === 'order' && req.method === 'GET') return ok(cart.map(c => { const p = products.find(p => p.productID == c.productID);
       return { productID: String(p.productID), product_code: p.product_code, articul: p.articul, quantity: String(c.quantity), comment: c.comment, price: p.price, price_uah: p.price_uah }; }));
-    if (key === 'order') { for (const r of JSON.parse(f.get('data'))) { cart = cart.filter(c => c.productID != r.productID); cart.push(r); } return ok('1'); }
+    if (key === 'order') { for (const r of JSON.parse(f.get('data'))) { cart = cart.filter(c => c.productID != r.productID); if (String(r.productID) !== refused) cart.push(r); } return ok('1'); }
     if (key === 'order/delete') { const d = JSON.parse(f.get('data')).map(r => String(r.productID)); cart = cart.filter(c => !d.includes(String(c.productID))); return ok('1'); }
     if (key === 'clear_cart') { cart = []; return ok(); }
-    if (key === 'order/put') { if (!cart.length) return err(46);
+    if (key === 'order/put') { if (race) { cart = race; race = null; } if (!cart.length) return err(46);
       const o = order('new', 0, cart.map(c => [c.productID - 1000, +c.quantity]), { targetID: f.get('targetID'), addressID: f.get('addressID') || '0' });
-      orders.unshift(o); cart = []; return ok({ orderID: +o.orderID }); }
+      orders.unshift(o); cart = []; if (lose) return res.destroy(); return ok({ orderID: +o.orderID }); }
     if (s[0] === 'order' && s[2]) { const o = find(s[1]); if (!o) return err(47); if (o.closed || o.kind === 'ordered') return err(48);
       if (s[2] === 'reserve') { o.kind = 'reserved'; o.reserveddate = f.get('reserveddate') || dmy(day(1)); o.reservedquantity = o.quantity; return ok(undefined, { reserveddate: o.reserveddate }); }
       if (s[2] === 'ship') { o.kind = 'ordered'; o.status = 'Обробка'; o.shipingdate = f.get('shipingdate') || dmy(day()) + ' 18:00'; if (f.get('accounting')) o.accounting = f.get('accounting'); return ok(); }
@@ -86,7 +106,7 @@ http.createServer((req, res) => {
     if (key === 'categories') return ok([[11, 1, "Комп'ютери"], [21, 1, 'Ноутбуки'], [12, 11, 'Комплектуючі'], [13, 11, 'Монітори']].map(([categoryID, parentID, name]) => ({ categoryID, parentID, realcat: 0, name })));
     if (s[0] === 'products') { const t = (q.get('search') || '').toLowerCase();
       return ok(page(products.filter(p => (['1', '11'].includes(s[1]) || p.categoryID == s[1]) && `${p.name} ${p.articul}`.toLowerCase().includes(t)))); }
-    if (s[0] === 'product') { const p = products.find(p => s[1] === 'product_code' ? p.product_code === s[2] : p.productID == s[1]); return p ? ok(p) : err(23); }
+    if (s[0] === 'product') { const p = products.find(p => s[1] === 'product_code' ? p.product_code === s[2] : p.productID == s[1]); return p ? ok(withStock(p)) : err(23); }
     if (key === 'targets') return ok([['1', 'ПВ Дніпро', 'Самовивіз', 'Дніпро'], ['4', 'Відправка Новою поштою', 'Служба доставки', 'Київ'], ['5', 'Київ, маршрут №1', 'Маршрут', 'Київ']].map(([targetID, name, type, region]) => ({ targetID, name, type, region })));
     if (key === 'addresses') return ok([{ addressID: 128, name: 'Офіс', address: 'Київ, вул. Тестова, 1', targets: '4,5' }]);
     if (key === 'contacts') return ok([{ contactID: 15, fullname: 'Тестовий Контакт', position: 'Закупівлі' }]);

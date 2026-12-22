@@ -47,6 +47,8 @@ class Store(private val context: Context) {
 
     fun get(key: String): String? = prefs.getString(key, null)
     fun put(key: String, value: String?) = prefs.edit().putString(key, value).apply()
+    /** Повертається лише тоді, коли значення вже на диску. */
+    fun putNow(vararg values: Pair<String, String?>) { prefs.edit().apply { values.forEach { (key, value) -> putString(key, value) } }.commit() }
 
     fun productRef(id: String): ProductRef? = names.getString(id, null)?.let {
         val a = JSONArray(it); ProductRef(id, a.optString(0), a.optString(1))

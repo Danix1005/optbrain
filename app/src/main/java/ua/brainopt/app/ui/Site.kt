@@ -34,7 +34,7 @@ fun SiteScreen(vm: MainViewModel, journal: Boolean) {
     var error by remember { mutableStateOf(false) }
     var web by remember { mutableStateOf<WebView?>(null) }
     BackHandler { web?.takeIf { it.canGoBack() }?.goBack() ?: vm.back() }
-    if (journal) DisposableEffect(Unit) { onDispose { if (vm.stack.lastOrNull() !is Screen.Site) vm.siteClosed() } }
+    DisposableEffect(Unit) { onDispose { if (vm.stack.lastOrNull() !is Screen.Site) vm.siteClosed(journal) } }
     SubScreen(if (journal) "Сайт Brain" else "Вхід на сайт Brain", vm::back) { pad ->
         Column(Modifier.padding(pad).fillMaxSize().imePadding()) {
             Muted(if (journal) "Це сам сайт: бронювання, відвантаження й закриття тут справжні."

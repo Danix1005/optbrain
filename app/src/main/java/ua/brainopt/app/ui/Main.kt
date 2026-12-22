@@ -36,6 +36,10 @@ import androidx.compose.ui.unit.*
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.core.content.FileProvider
 import com.composables.icons.lucide.*
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.filterNotNull
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.launch
 import ua.brainopt.app.*
 import ua.brainopt.app.R
 import kotlinx.coroutines.Dispatchers
@@ -46,9 +50,13 @@ import java.io.File
 fun Root(vm: MainViewModel) {
     val snackbar = remember { SnackbarHostState() }
     LaunchedEffect(Unit) {
-        snapshotFlow { vm.message }.collect { m ->
-            if (m != null) { vm.message = null; snackbar.showSnackbar(m, withDismissAction = true, 
-                duration = if (m.length > 60) SnackbarDuration.Long else SnackbarDuration.Short) }
+        while (true) {
+            val m = snapshotFlow { vm.message }.filterNotNull().first()
+            vm.message = null
+            val shown = launch { snackbar.showSnackbar(m, withDismissAction = true, duration = if (m.length > 60) SnackbarDuration.Long else SnackbarDuration.Short) }
+            // Нове повідомлення не чекає, доки згасне старе, але й старе лишається на екрані принаймні 3 секунди.
+            val next = launch { delay(3_000); snapshotFlow { vm.message }.filterNotNull().first(); shown.cancel() }
+            shown.join(); next.cancel()
         }
     }
     Box(Modifier.fillMaxSize().background(MaterialTheme.colorScheme.background)) {
