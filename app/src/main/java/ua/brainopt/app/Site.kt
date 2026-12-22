@@ -104,6 +104,22 @@ object SiteOrders {
     )
 }
 
+/** Звіти сайту: та сама адреса, з якої сайт будує звіт у своєму розділі «Звіти». Лише читання. */
+object SiteReports {
+    fun path(type: ReportType, period: Period) =
+        "get_report?reportType=${type.api}&startDate=${period.from.format(apiDate)}&finishDate=${period.to.format(apiDate)}"
+
+    /** Повертає HTML звіту; порожній рядок означає, що даних за період немає. */
+    fun parse(text: String): String {
+        val json = try { JSONObject(text) } catch (e: JSONException) { throw SiteException(CHANGED) }
+        if (!json.flag("status")) throw SiteException(json.str("message").ifBlank { "Сайт Brain не зміг сформувати звіт. Спробуйте пізніше." })
+        if (!json.has("report")) throw SiteException(CHANGED)
+        return json.str("report")
+    }
+
+    private const val CHANGED = "Сайт Brain змінив вигляд звітів, і додаток не може їх прочитати. Перевірте, чи є оновлення додатка."
+}
+
 object Site {
     val base: Uri = Uri.parse(BuildConfig.SITE_URL)
     val journal get() = "${BuildConfig.SITE_URL}orders"
@@ -175,12 +191,15 @@ class SiteReader(private val context: Context) {
             }
             override fun onPageFinished(view: WebView, url: String?) {
                 if (!c.isActive) return
-                view.evaluateJavascript("[location.href,(document.querySelector('pre')||document.body||{}).textContent||'']") { raw ->
+                // Третє значення: сторінка — голий текст без розмітки. Так сайт відповідає, наприклад, на завеликий період звіту.
+                view.evaluateJavascript("[location.href,(document.querySelector('pre')||document.body||{}).textContent||''," +
+                    "!!document.body&&!document.body.querySelector('*')]") { raw ->
                     val page = runCatching { JSONArray(raw) }.getOrNull()
                     if (page == null || page.optString(0) != address) return@evaluateJavascript
                     val text = page.optString(1).trim()
                     when {
                         text.startsWith("{") -> if (c.isActive) c.resume(text)
+                        status == 200 && page.optBoolean(2) && text.length in 1..200 -> fail(SiteException("Сайт Brain відповів: $text"))
                         status == 401 -> fail(SiteLoginException())
                         status == 429 -> fail(SiteException("Забагато запитів до сайту Brain. Зачекайте хвилину."))
                         status >= 500 -> fail(SiteException("Сайт Brain тимчасово не працює. Спробуйте пізніше."))
@@ -202,6 +221,6 @@ class SiteReader(private val context: Context) {
     fun close() { view?.destroy(); view = null }
 
     private companion object {
-        const val OTHER_PAGE = "Сайт Brain показав іншу сторінку замість замовлень. Подивіться, що він просить: «Обліковий запис», «Відкрити сайт»."
+        const val OTHER_PAGE = "Сайт Brain показав іншу сторінку замість даних. Подивіться, що він просить: «Обліковий запис», «Відкрити сайт»."
     }
 }

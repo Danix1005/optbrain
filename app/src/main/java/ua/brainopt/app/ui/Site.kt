@@ -36,7 +36,7 @@ fun SiteScreen(vm: MainViewModel, journal: Boolean) {
     SubScreen(if (journal) "Сайт Brain" else "Вхід на сайт Brain", vm::back) { pad ->
         Column(Modifier.padding(pad).fillMaxSize().imePadding()) {
             Muted(if (journal) "Це сам сайт: бронювання, відвантаження й закриття тут справжні."
-                else "Увійдіть на сайті Brain. Додаток не бачить і не зберігає цей пароль, а лише читає ваш журнал замовлень.",
+                else "Увійдіть на сайті Brain. Додаток не бачить і не зберігає цей пароль, а лише читає ваш журнал замовлень і звіти.",
                 Modifier.padding(16.dp, 0.dp, 16.dp, 8.dp))
             if (progress < 100) LinearProgressIndicator({ progress / 100f }, Modifier.fillMaxWidth())
             if (error) Notice("Сайт не відкрився", "Перевірте інтернет і спробуйте ще раз.", "Повторити") { error = false; web?.loadUrl(Site.journal) }

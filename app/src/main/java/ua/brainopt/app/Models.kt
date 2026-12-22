@@ -135,7 +135,8 @@ data class Address(val id: String, val name: String, val address: String, val ta
 data class Contact(val id: String, val name: String, val position: String)
 data class Currency(val name: String, val value: String)
 
-enum class ReportType(val api: String, val title: String, val group: String) {
+/** site: сайт Brain уміє видати цей звіт, коли API відмовляє. */
+enum class ReportType(val api: String, val title: String, val group: String, val site: Boolean = true) {
     ShipBalanceShort("shipment_balance_short", "Залишки по відвантаженнях (короткий)", "Відвантаження"),
     ShipBalance("shipment_balance", "Залишки по відвантаженнях (повний)", "Відвантаження"),
     Postal("postal_declarations", "Поштові декларації", "Відвантаження"),
@@ -148,9 +149,9 @@ enum class ReportType(val api: String, val title: String, val group: String) {
     Warranty("warranty_list", "Гарантійна відомість", "Гарантія та брак"),
     Rejects("rejects_report", "Брак товару", "Гарантія та брак"),
     RejectMoves("rejects_movements", "Рух браку", "Гарантія та брак"),
-    Serials("serial_numbers_by_dealer", "Серійні номери", "Гарантія та брак"),
+    Serials("serial_numbers_by_dealer", "Серійні номери", "Гарантія та брак", site = false),
     B2b("b2bsales", "B2B продажі", "Продажі"),
-    Lenovo("lenovo_sales", "Продажі Lenovo", "Продажі"),
+    Lenovo("lenovo_sales", "Продажі Lenovo", "Продажі", site = false),
     ComSales("commission_sales", "Комісійні продажі (повний)", "Комісія"),
     ComProcessing("commission_sales_processing", "Комісійні продажі (у роботі)", "Комісія"),
     ComBalance("shipment_balance_commission", "Залишки з відвантажень", "Комісія"),
@@ -159,5 +160,8 @@ enum class ReportType(val api: String, val title: String, val group: String) {
     ComWarranty("warranty_list_commission", "Гарантійна відомість", "Комісія"),
     ComRejects("rejects_report_commission", "Брак", "Комісія"),
     ComReturns("com_returns", "Незакриті повернення", "Комісія"),
-    ComDocs("unclosed_com_docs", "Незакриті документи", "Комісія"),
+    ComDocs("unclosed_com_docs", "Незакриті документи", "Комісія");
+
+    /** Картку клієнта додаток показує по-своєму: сальдо, накладні, оплати й комісія. */
+    val card get() = this == ClientCard || this == ComCard
 }

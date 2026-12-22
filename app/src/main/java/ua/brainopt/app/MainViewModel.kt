@@ -76,8 +76,12 @@ class LogisticsState {
     fun reset() { job?.cancel(); orders = null; loading = false; error = null; unreadable = false; loadedAt = 0; shown = null }
 }
 
-class ReportState {
-    var period by mutableStateOf(Period.last(14))
+class ReportState(days: Long = 14) {
+    var period by mutableStateOf(Period.last(days))
+    /** Показаний звіт узято із сайту Brain, бо через API Brain його не дає. */
+    var fromSite by mutableStateOf(false)
+    /** Звіт можна взяти лише із сайту, а на сайт треба ввійти. */
+    var needSite by mutableStateOf(false)
     var loading by mutableStateOf(false)
     var error by mutableStateOf<String?>(null)
     var html by mutableStateOf<String?>(null)
@@ -110,6 +114,12 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     /** Користувач увійшов на сайт, тож за помилки 34 замовлення читаємо звідти. */
     var siteOn by mutableStateOf(store.get("site") != null); private set
     val fromSite get() = ordersDenied && siteOn
+    /**
+     * Валюта картки з останнього звіту того самого типу, де її було видно: у короткому періоді може не бути перерахунків.
+     * Окремо для кожного типу, бо комісійний договір може бути в іншій валюті.
+     */
+    private val cardForeign = mutableStateMapOf<ReportType, Boolean>()
+    fun cardForeign(type: ReportType) = cardForeign[type] ?: (store.get("cardForeign.${type.api}") != null)
     val known = mutableStateMapOf<String, Order>()
     val names = mutableStateMapOf<String, ProductRef>()
 
@@ -132,6 +142,8 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     var dirsError by mutableStateOf<String?>(null)
     var currencies by mutableStateOf<List<Currency>>(emptyList())
     val reports = mutableStateMapOf<ReportType, ReportState>()
+    /** Звіти, на які API відповіло помилкою 34: до кінця сеансу беремо їх одразу із сайту. */
+    private val deniedReports = HashSet<ReportType>()
 
     private val updater = Updater(app)
     var update by mutableStateOf<Release?>(null); private set
@@ -205,9 +217,14 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         stack.clear(); tab = Tab.Orders
         listOf(orders, shipments).forEach { it.feed.reset(); it.query = "" }
         logistics.reset(); ordersDenied = false
-        products.reset(); known.clear(); names.clear(); details.clear(); reports.clear(); path.clear()
+        products.reset(); known.clear(); names.clear(); details.clear(); reports.clear(); deniedReports.clear(); path.clear()
         cart.clear(); cartLoaded = false; categories = emptyList(); dirs = null; currencies = emptyList()
-        search = ""; shownSearch = ""
+        search = ""; shownSearch = ""; cardForeign.clear()
+    }
+
+    fun knowCardCurrency(type: ReportType, foreign: Boolean) {
+        if (cardForeign[type] == foreign) return
+        cardForeign[type] = foreign; store.put("cardForeign.${type.api}", if (foreign) "1" else null)
     }
 
     // Замовлення
@@ -350,12 +367,31 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         if (ordersDenied && !siteOn && !isFresh(logistics.loadedAt)) loadLogistics(orders.period, true)
     }
 
-    private suspend fun refreshOrder(id: String) {
+    /** since: коли замовлення створено, якщо це відомо з іншого джерела. */
+    private suspend fun refreshOrder(id: String, since: LocalDate? = null) {
         val added = known[id]?.added?.take(10)?.let { runCatching { LocalDate.parse(it) }.getOrNull() }
-        val from = added ?: LocalDate.now().minusDays(90)
+        val from = added ?: since?.minusDays(1) ?: LocalDate.now().minusDays(90)
         val page = if (fromSite) siteOrders(null, Period(from, LocalDate.now()), 0, id)
             else api.orders(null, from.format(apiDate), LocalDate.now().format(apiDate), PAGE, 0, id)
         page?.list?.firstOrNull { it.id == id }?.let { known[id] = it }
+    }
+
+    /** Замовлення з картки клієнта: у документах номер має вигляд 40-26000000, а в журналі це замовлення 26000000. */
+    fun openCardOrder(number: String, created: String) {
+        val id = number.substringAfterLast('-')
+        if (id.isEmpty() || !id.all(Char::isDigit)) return
+        if (known[id] != null) { open(Screen.OrderDetail(id)); return }
+        if (ordersDenied && !siteOn) { message = "Щоб відкрити замовлення, увійдіть на сайт Brain: «Обліковий запис» → «Увійти на сайт»."; return }
+        action {
+            val viaSite = fromSite
+            refreshOrder(id, runCatching { LocalDate.parse(created.take(10), apiDate) }.getOrNull())
+            when {
+                known[id] != null -> open(Screen.OrderDetail(id))
+                // Сеанс на сайті скінчився, і про це вже сказано: не підміняємо те повідомлення.
+                viaSite && !siteOn -> Unit
+                else -> message = "$number не знайдено в журналі замовлень"
+            }
+        }
     }
 
     fun loadOrder(id: String) {
@@ -537,24 +573,48 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     private fun file(type: ReportType, p: Period, ext: String) =
         File(store.reportsDir, "${type.api}_${p.from.format(apiDate)}-${p.to.format(apiDate)}.$ext")
 
-    fun report(type: ReportType) = reports.getOrPut(type) { ReportState() }
+    fun report(type: ReportType) = reports.getOrPut(type) { ReportState(if (type.card) 30 else 14) }
 
     /** Зберігає звіт, навіть якщо він уже не потрібен екрану: Brain цей запит порахував. Після виходу з облікового запису не зберігає. */
-    private suspend fun downloadReport(type: ReportType, p: Period): String {
+    private suspend fun downloadReport(type: ReportType, p: Period): Pair<String, Boolean> {
         val user = login
         try {
             return withContext(NonCancellable) {
-                api.reportHtml(type, p.from.format(apiDate), p.to.format(apiDate)).also {
-                    if (login == user) withContext(Dispatchers.IO) { file(type, p, "html").writeText(it) }
+                fetchReport(type, p).also { (html, viaSite) ->
+                    if (login == user) withContext(Dispatchers.IO) {
+                        file(type, p, "html").writeText(html)
+                        // Позначка, що звіт узято із сайту: після перезапуску збережений звіт так і підписано.
+                        file(type, p, "site").let { if (viaSite) it.writeText("site") else it.delete() }
+                    }
                 }
             }
         } finally { currentCoroutineContext().ensureActive() }
     }
 
+    /**
+     * Спершу API. Якщо Brain цей звіт через API не дає (помилка 34), читаємо той самий звіт на сайті, куди користувач
+     * увійшов сам. Якщо не ввійшов, SiteLoginException: екран запропонує ввійти. Друге значення: звіт узято із сайту.
+     */
+    private suspend fun fetchReport(type: ReportType, p: Period): Pair<String, Boolean> {
+        if (type !in deniedReports) try {
+            return api.reportHtml(type, p.from.format(apiDate), p.to.format(apiDate)) to false
+        } catch (e: ApiException) {
+            if (e.code != NO_RIGHTS || !type.site) throw e
+            deniedReports += type
+        }
+        if (!siteOn) throw SiteLoginException()
+        try {
+            return SiteReports.parse(site.read(SiteReports.path(type, p))) to true
+        } catch (e: SiteLoginException) {
+            siteOn = false; store.put("site", null)
+            throw e
+        }
+    }
+
     /** Показує збережений звіт за обраний період, не витрачаючи ліміт запитів. */
     fun openSaved(type: ReportType) {
         val s = report(type)
-        s.error = null
+        s.error = null; s.needSite = false
         val f = file(type, s.period, "html")
         if (f.exists()) loadReport(type, false) else { s.html = null; s.shown = null }
     }
@@ -563,13 +623,13 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         val s = report(type)
         if (s.loading) return
         val p = s.period
-        s.loading = true; s.error = null
+        s.loading = true; s.error = null; s.needSite = false
         viewModelScope.launch {
             val f = file(type, p, "html")
             attempt({ s.error = it }) {
-                val cached = withContext(Dispatchers.IO) { if (!force && f.exists()) f.readText() else null }
-                val html = cached ?: downloadReport(type, p)
-                s.html = html; s.loadedAt = f.lastModified(); s.shown = p
+                val cached = withContext(Dispatchers.IO) { if (!force && f.exists()) f.readText() to file(type, p, "site").exists() else null }
+                val (html, viaSite) = cached ?: try { downloadReport(type, p) } catch (e: SiteLoginException) { s.needSite = true; throw e }
+                s.html = html; s.loadedAt = f.lastModified(); s.shown = p; s.fromSite = viaSite
             }
             s.loading = false
         }
@@ -577,10 +637,17 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
 
     fun exportXls(type: ReportType, onReady: (File) -> Unit) {
         val p = report(type).period
+        if (type in deniedReports) { message = EXCEL_ON_SITE; return }
         action {
             val f = file(type, p, "xls")
             if (!f.exists() || !isFresh(f.lastModified())) {
-                val bytes = api.reportXls(type, p.from.format(apiDate), p.to.format(apiDate))
+                val bytes = try {
+                    api.reportXls(type, p.from.format(apiDate), p.to.format(apiDate))
+                } catch (e: ApiException) {
+                    if (e.code != NO_RIGHTS || !type.site) throw e
+                    deniedReports += type; message = EXCEL_ON_SITE
+                    return@action
+                }
                 withContext(Dispatchers.IO) { f.writeBytes(bytes) }
             }
             onReady(f)
@@ -637,6 +704,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     private companion object {
         const val PAGE = 50
         const val NO_RIGHTS = 34
+        const val EXCEL_ON_SITE = "Файл Excel цього звіту Brain через API не дає. Його можна завантажити на сайті Brain: розділ «Звіти», значок Excel біля звіту."
         const val ROOT_CATEGORY = "1" // батько всіх категорій верхнього рівня
         val CODE = Regex("(?i)[A-Z]{1,2}\\d{6,8}")
         val NOT_FOUND = setOf(23, 32, 53)

@@ -96,6 +96,8 @@ http.createServer((req, res) => {
       // Справжній API кладе звіт у report, хоча в документації написано result.
       const report = html => res.end(JSON.stringify({ status: 1, report: html }));
       if (s[1] === 'order_report_logistics') return report(require('./mock-report')());
+      const date = v => { const [d, m, y] = String(v).split('.').map(Number); return new Date(y, m - 1, d); };
+      if (s[1].startsWith('client_card')) return report(require('./mock-card')(date(q.get('date_from')), date(q.get('date_to'))));
       return report(`<h3>Звіт ${s[1]}</h3><table><tr><th>Дата</th><th>Документ</th><th>Одержувач</th><th>Сума, грн</th></tr>${Array.from({ length: 25 }, (_, i) => `<tr><td>${dmy(day(-i))}</td><td>TTN-${1000 + i}</td><td>Тестовий одержувач</td><td>${(i * 731.5 + 100).toFixed(2)}</td></tr>`).join('')}</table>`); }
     err(48);
   });

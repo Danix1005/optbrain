@@ -1,9 +1,15 @@
 // Імітація сайту opt.brain.com.ua для mock-server.js: сторінка входу, журнал і GET /get_orders. Дані вигадані.
-// Логін і пароль сайту: test / test. Керування під час перевірки:
+// Логін і пароль сайту: test / test. Звіти: GET /get_report (картка клієнта з mock-card.js). Керування під час перевірки:
 //   /mock-site/expire             завершує сеанс
 //   /mock-site/check?on=1         «перевірка браузера» (403), сторінка якої сама себе перезавантажує; ?on=0 вимикає
 //   /mock-site/broken?as=html     замість замовлень звичайна сторінка; ?as=redirect перенаправляє на головну; ?as= вимикає
 const { randomUUID } = require('crypto');
+const card = require('./mock-card');
+// Звіти, які сайт видає за адресою /get_report. Серійних номерів і продажів Lenovo там немає.
+const REPORTS = new Set(['client_card', 'payment_shedule', 'order_report_logistics', 'shipment_balance_short', 'shipment_balance', 'warranty_list',
+  'rejects_movements', 'rejects_report', 'reserves', 'postal_declarations', 'b2bsales', 'payments', 'bonuses', 'client_card_commission', 'commission_sales',
+  'commission_sales_processing', 'shipment_balance_commission', 'payments_commission', 'rejects_report_commission', 'warranty_list_commission',
+  'com_returns', 'unclosed_com_docs']);
 const pad = n => String(n).padStart(2, '0');
 const stamp = d => `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} 10:15:00`;
 const parse = s => { const [d, m, y] = s.split('.').map(Number); return new Date(y, m - 1, d); };
@@ -32,7 +38,7 @@ module.exports = (req, res, u, form, orders, products) => {
   if (path === '/mock-site/expire') { sessions = new Set(); return html(200, 'ok'); }
   if (path === '/mock-site/check') { check = q.get('on') === '1'; return html(200, 'ok'); }
   if (path === '/mock-site/broken') { broken = q.get('as') || ''; return html(200, 'ok'); }
-  if (!['/', '/orders', '/get_orders', '/dealer/login', '/dealer/logout'].includes(path)) return false;
+  if (!['/', '/orders', '/get_orders', '/get_report', '/dealer/login', '/dealer/logout'].includes(path)) return false;
   // GET /orders/<sid> належить API, тут лише точна адреса сторінки.
   if (check) {
     res.setHeader('cf-mitigated', 'challenge');
@@ -52,6 +58,18 @@ module.exports = (req, res, u, form, orders, products) => {
   if (path === '/orders') return html(200, page('Журнал', `${exit}<h1>Журнал замовлень</h1><p>Замовлень: ${orders.length}</p><button onclick="alert('Тестова дія')">Тестова дія</button>`));
   if (broken === 'redirect') return go('/');
   if (broken) return html(200, page('Оголошення', '<h1>Оголошення порталу</h1>'));
+  if (path === '/get_report') {
+    const type = q.get('reportType') || '';
+    // Як і справжній сайт, на невідомий тип і завеликий період відповідає голим текстом.
+    if (!REPORTS.has(type)) return html(200, 'Некоректний тип звіту');
+    const start = parse(q.get('startDate')), finish = parse(q.get('finishDate'));
+    if ((finish - start) / 864e5 + 1 > 92) return html(200, 'Максимальна кількість днів 92');
+    const report = type.startsWith('client_card') ? card(start, finish, orders)
+      : `<h3>Звіт ${type} із сайту</h3><table><tr><th>Дата</th><th>Документ</th><th>Сума</th></tr><tr><td>${q.get('startDate')}</td><td>Тестовий документ</td><td>100,00</td></tr></table>`;
+    res.setHeader('Content-Type', 'application/json');
+    res.end(JSON.stringify({ status: 1, report }));
+    return true;
+  }
   const from = parse(q.get('dateStart')), to = parse(q.get('dateFinish')); to.setHours(23, 59);
   const kinds = (q.get('type') || '').split(',').filter(Boolean), number = q.get('orderSearch') || '';
   const list = orders.filter(o => o.date >= from && o.date <= to && (!kinds.length || kinds.includes(o.kind)) && o.orderID.includes(number));

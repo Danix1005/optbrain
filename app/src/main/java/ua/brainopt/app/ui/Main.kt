@@ -17,6 +17,7 @@ import androidx.compose.material.icons.automirrored.outlined.*
 import androidx.compose.material.icons.outlined.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.saveable.rememberSaveableStateHolder
 import androidx.compose.ui.*
 import androidx.compose.ui.graphics.vector.ImageVector
@@ -27,6 +28,8 @@ import androidx.compose.ui.unit.*
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.core.content.FileProvider
 import ua.brainopt.app.*
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import java.io.File
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -156,8 +159,8 @@ private fun AccountScreen(vm: MainViewModel) {
             if (vm.currencies.isNotEmpty()) Panel { Heading("Курси Brain"); vm.currencies.forEach { Fact(it.name, it.value) } }
             if (vm.siteOn || vm.ordersDenied) Panel {
                 Heading("Сайт Brain")
-                Muted(if (vm.siteOn) "Вхід виконано. Поки Brain не відкрив список замовлень для додатка, вони беруться із сайту."
-                    else "Увійдіть, щоб бачити всі замовлення з цінами, а не лише звіт.", Modifier.padding(vertical = 6.dp))
+                Muted(if (vm.siteOn) "Вхід виконано. Замовлення і звіти, яких Brain не дає через API, додаток бере із сайту."
+                    else "Увійдіть, щоб бачити всі замовлення з цінами та звіти, яких немає в API.", Modifier.padding(vertical = 6.dp))
                 if (vm.siteOn) {
                     OutlinedButton({ vm.open(Screen.Site(journal = true)) }, Modifier.fillMaxWidth()) { Text("Відкрити сайт") }
                     TextButton(vm::siteSignOut, Modifier.fillMaxWidth()) { Text("Вийти із сайту") }
@@ -234,7 +237,14 @@ private fun shareXls(context: Context, file: File, onNoApp: () -> Unit) {
 private fun ReportScreen(vm: MainViewModel, type: ReportType) {
     val s = vm.report(type)
     val context = LocalContext.current
-    LaunchedEffect(type) { if (s.html == null && !s.loading) vm.openSaved(type) }
+    LaunchedEffect(type, vm.siteOn) {
+        when {
+            // Користувач щойно ввійшов на сайт заради цього звіту.
+            s.needSite -> if (vm.siteOn && !s.loading) vm.loadReport(type, true)
+            s.html == null && !s.loading -> vm.openSaved(type)
+        }
+    }
+    var asSite by rememberSaveable { mutableStateOf(false) }
     SubScreen(type.title, vm::back, bottom = {
         BottomActions {
             OutlinedButton({ vm.loadReport(type, true) }, Modifier.weight(1f), enabled = !s.loading) { Text(if (s.html == null) "Показати" else "Оновити") }
@@ -245,15 +255,35 @@ private fun ReportScreen(vm: MainViewModel, type: ReportType) {
         Column(Modifier.padding(pad).fillMaxSize(), verticalArrangement = Arrangement.spacedBy(6.dp)) {
             PeriodChips(s.period, listOf(1, 7, 14, 30, 90), 92) { if (!s.loading && !vm.busy) { s.period = it; vm.openSaved(type) } }
             if (s.loading) LinearProgressIndicator(Modifier.fillMaxWidth())
-            s.error?.let { Text(it, Modifier.padding(horizontal = 16.dp), color = MaterialTheme.colorScheme.error) }
+            if (s.needSite) Notice("Цей звіт Brain дає лише на сайті",
+                "Увійдіть на сайт Brain у вікні додатка, і звіти, яких немає в API, додаток братиме звідти, лише для перегляду.",
+                "Увійти на сайт") { vm.open(Screen.Site(journal = false)) }
+            else s.error?.let { Text(it, Modifier.padding(horizontal = 16.dp), color = MaterialTheme.colorScheme.error) }
             if (s.html == null && !s.loading && !vm.busy && s.error == null) Notice("Оберіть період",
                 "Brain видає один тип звіту раз на 5 хвилин, тому одразу вирішіть: переглянути тут чи отримати файл Excel.")
             val html = s.html
             val shown = s.shown
+            // Картку розбираємо поза головним потоком: за три місяці це сотні рядків.
+            val parsed by produceState<Pair<String, CustomerCard?>?>(null, html, type, shown) {
+                value = if (html != null && type.card) html to withContext(Dispatchers.Default) { runCatching { ClientCardReport.parse(html, shown?.to) }.getOrNull() } else null
+            }
+            val card = parsed?.takeIf { it.first == html }
             if (html != null && shown != null) {
                 val time = SimpleDateFormat("dd.MM HH:mm", Locale.ROOT).format(Date(s.loadedAt))
-                Muted("${shown.from.format(apiDate)} – ${shown.to.format(apiDate)}, станом на $time", Modifier.padding(horizontal = 16.dp))
-                if (html.isBlank()) Notice("За цей період даних немає") else AndroidView(
+                Muted("${shown.from.format(apiDate)} – ${shown.to.format(apiDate)}, станом на $time" + if (s.fromSite) ", із сайту Brain" else "",
+                    Modifier.padding(horizontal = 16.dp))
+                if (type.card && html.isNotBlank() && card != null) {
+                    if (card.second == null) Muted("Не вдалося надійно розібрати картку, тому вона показана так, як її видає Brain.",
+                        Modifier.padding(horizontal = 16.dp))
+                    else Row(Modifier.padding(horizontal = 16.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        FilterChip(!asSite, { asSite = false }, { Text("Картка") })
+                        FilterChip(asSite, { asSite = true }, { Text("Як на сайті") })
+                    }
+                }
+                val customer = card?.second
+                if (type.card && html.isNotBlank() && card == null) Loading()
+                else if (customer != null && !asSite) CustomerCardView(vm, type, customer, Modifier.weight(1f).fillMaxWidth())
+                else if (html.isBlank()) Notice("За цей період даних немає") else AndroidView(
                     { ctx ->
                         WebView(ctx).apply {
                             settings.javaScriptEnabled = false
@@ -261,6 +291,7 @@ private fun ReportScreen(vm: MainViewModel, type: ReportType) {
                             settings.allowFileAccess = false
                             settings.allowContentAccess = false
                             settings.useWideViewPort = true
+                            settings.loadWithOverviewMode = true
                             settings.builtInZoomControls = true
                             settings.displayZoomControls = false
                         }
@@ -273,6 +304,8 @@ private fun ReportScreen(vm: MainViewModel, type: ReportType) {
     }
 }
 
-private fun page(body: String) = """<meta name="viewport" content="width=device-width,initial-scale=1,minimum-scale=0.3">
+/** Звіт із власними стилями Brain показуємо як є, лише вміщуємо в ширину екрана: наші стилі ламали б його розмітку. */
+private fun page(body: String) = if (Regex("(?i)<style").containsMatchIn(body)) """<meta name="viewport" content="width=800,minimum-scale=0.2">$body"""
+else """<meta name="viewport" content="width=device-width,initial-scale=1,minimum-scale=0.3">
 <style>body{font:14px sans-serif;margin:12px;color:#1a211d;background:#fff}table{border-collapse:collapse}
 td,th{border:1px solid #d3dcd7;padding:6px 8px;text-align:left;vertical-align:top}th{background:#ebf0ed}</style>$body"""
