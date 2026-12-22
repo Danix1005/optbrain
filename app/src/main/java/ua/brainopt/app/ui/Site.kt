@@ -18,8 +18,10 @@ import androidx.compose.foundation.layout.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
+import com.composables.icons.lucide.*
 import ua.brainopt.app.*
 
 /**
@@ -39,9 +41,9 @@ fun SiteScreen(vm: MainViewModel, journal: Boolean) {
                 else "Увійдіть на сайті Brain. Додаток не бачить і не зберігає цей пароль, а лише читає ваш журнал замовлень і звіти.",
                 Modifier.padding(16.dp, 0.dp, 16.dp, 8.dp))
             if (progress < 100) LinearProgressIndicator({ progress / 100f }, Modifier.fillMaxWidth())
-            if (error) Notice("Сайт не відкрився", "Перевірте інтернет і спробуйте ще раз.", "Повторити") { error = false; web?.loadUrl(Site.journal) }
+            if (error) Notice("Сайт не відкрився", "Перевірте інтернет і спробуйте ще раз.", "Повторити", Lucide.TriangleAlert) { error = false; web?.loadUrl(Site.journal) }
             AndroidView({ context -> siteView(context, vm, journal, { progress = it }, { error = it }).also { web = it; it.loadUrl(Site.journal) } },
-                Modifier.weight(1f).fillMaxWidth(), onRelease = { web = null; it.destroy() })
+                Modifier.weight(1f).fillMaxWidth().clipToBounds(), onRelease = { web = null; it.destroy() })
         }
     }
 }

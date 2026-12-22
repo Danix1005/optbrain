@@ -137,4 +137,13 @@ class ClientCardTest {
         assertEquals("get_report?reportType=client_card&startDate=01.12.2026&finishDate=07.12.2026",
             SiteReports.path(ReportType.ClientCard, Period(LocalDate.of(2026, 12, 1), LocalDate.of(2026, 12, 7))))
     }
+
+    @Test fun dailyBalanceKeepsLastValueOfEachDay() {
+        fun doc(day: Int, income: Int, balance: Int) = CardDoc(LocalDate.of(2026, 9, day), "1", "Оплата", CardKind.Payment,
+            BigDecimal(income), BigDecimal.ZERO, BigDecimal(balance))
+        val c = CardContract("Тест", listOf(doc(2, 10, 110), doc(4, 20, 130), doc(4, 5, 135)), BigDecimal(135))
+        assertEquals(listOf(100, 110, 110, 135, 135).map(::BigDecimal), c.daily(LocalDate.of(2026, 9, 1), LocalDate.of(2026, 9, 5)))
+        val empty = CardContract("Тест", emptyList(), BigDecimal(7))
+        assertEquals(List(2) { BigDecimal(7) }, empty.daily(LocalDate.of(2026, 9, 1), LocalDate.of(2026, 9, 2)))
+    }
 }

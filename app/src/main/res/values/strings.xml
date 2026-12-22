@@ -2,5 +2,9 @@
 <resources>
     <string name="app_name">Опт Замовлення</string>
     <color name="icon_bg">#17493F</color>
-    <style name="AppTheme" parent="android:Theme.Material.Light.NoActionBar" />
+    <color name="night">#0A0F0D</color>
+    <!-- Темне тло ще до того, як намалюється перший екран. -->
+    <style name="AppTheme" parent="android:Theme.Material.NoActionBar">
+        <item name="android:windowBackground">@color/night</item>
+    </style>
 </resources>

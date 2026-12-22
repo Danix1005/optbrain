@@ -5,17 +5,17 @@ package ua.brainopt.app.ui
 import androidx.compose.foundation.*
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.*
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.outlined.KeyboardArrowRight
-import androidx.compose.material.icons.outlined.*
 import androidx.compose.material3.*
-import androidx.compose.material3.pulltorefresh.PullToRefreshBox
 import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.*
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import com.composables.icons.lucide.*
 import kotlinx.coroutines.launch
 import ua.brainopt.app.*
 import java.time.LocalDate
@@ -38,21 +38,15 @@ fun OrdersTab(vm: MainViewModel, s: OrdersState, shipping: Boolean) {
             else listOf<Pair<OrderKind?, String>>(null to "Усі") + OrderKind.entries.map { it to it.title }
         Row(Modifier.horizontalScroll(rememberScrollState()).padding(horizontal = 16.dp), Arrangement.spacedBy(8.dp)) {
             kinds.forEach { (k, title) ->
-                FilterChip(s.kind == k, { s.kind = k; reload() }, { Text(title) })
+                Choice(s.kind == k, title) { s.kind = k; reload() }
             }
         }
         PeriodChips(s.period, listOf(7, 30, 90)) { s.period = it; reload() }
-        PullToRefreshBox(s.feed.loading && s.feed.items.isNotEmpty(), { vm.loadOrders(s, true, recheck = true) }, Modifier.weight(1f)) {
+        Refreshable(s.feed.loading, s.feed.items.isNotEmpty(), { vm.loadOrders(s, true, recheck = true) }, Modifier.weight(1f)) {
             LazyColumn(Modifier.fillMaxSize(), list, PaddingValues(16.dp, 8.dp, 16.dp, 24.dp),
                 verticalArrangement = Arrangement.spacedBy(10.dp)) {
                 if (shipping) item(key = "postal") {
-                    Panel(onClick = { vm.open(Screen.Report(ReportType.Postal)) }) {
-                        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                            Icon(Icons.Outlined.LocalShipping, null, tint = MaterialTheme.colorScheme.primary)
-                            Text("Поштові декларації", Modifier.weight(1f))
-                            Icon(Icons.AutoMirrored.Outlined.KeyboardArrowRight, null)
-                        }
-                    }
+                    Group { LinkRow(Lucide.Mail, "Поштові декларації", tint = SHIPPING) { vm.open(Screen.Report(ReportType.Postal)) } }
                 }
                 if (s.feed.items.isNotEmpty()) item(key = "total") {
                     Muted(if (vm.fromSite) "Показано: ${s.feed.items.size}, дані із сайту Brain" else "Знайдено: ${s.feed.total}")
@@ -82,27 +76,28 @@ private fun ReportOrdersTab(vm: MainViewModel, s: OrdersState, shipping: Boolean
         Row(Modifier.horizontalScroll(rememberScrollState()).padding(horizontal = 16.dp), Arrangement.spacedBy(8.dp)) {
             (if (shipping) listOf(true to "До відвантаження", false to "Відвантажені")
             else listOf(null to "Усі", true to "Не відвантажені", false to "Відвантажені")).forEach { (value, title) ->
-                FilterChip(s.pending == value, { s.pending = value }, { Text(title) })
+                Choice(s.pending == value, title) { s.pending = value }
             }
         }
         PeriodChips(s.period, listOf(7, 30, 90), 92) { s.period = it }
-        PullToRefreshBox(l.loading && l.orders != null || s.feed.loading, { vm.retryOrders(s) }, Modifier.weight(1f)) {
+        Refreshable(l.loading || s.feed.loading, l.orders != null || s.feed.loading, { vm.retryOrders(s) }, Modifier.weight(1f)) {
             LazyColumn(Modifier.fillMaxSize(), list, PaddingValues(16.dp, 8.dp, 16.dp, 24.dp),
                 verticalArrangement = Arrangement.spacedBy(10.dp)) {
                 item(key = "about") {
                     Panel(onClick = { vm.openLogisticsReport() }) {
                         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                            IconTile(Lucide.Eye, MaterialTheme.colorScheme.tertiary)
                             Column(Modifier.weight(1f)) {
                                 Text("Лише перегляд, без цін", fontWeight = FontWeight.SemiBold)
                                 Muted("Brain закрив список замовлень для вашого логіна, тому показуємо звіт «Замовлення (логістика)»" +
                                     if (l.loadedAt > 0) ", станом на ${stamp(l.loadedAt)}." else ".")
                             }
-                            Icon(Icons.AutoMirrored.Outlined.KeyboardArrowRight, "Відкрити звіт")
+                            Chevron()
                         }
                     }
                 }
                 item(key = "site") {
-                    Button({ vm.open(Screen.Site(journal = false)) }, Modifier.fillMaxWidth()) { Text("Увійти на сайт, щоб бачити ціни") }
+                    Button({ vm.open(Screen.Site(journal = false)) }, Modifier.fillMaxWidth()) { ActionLabel(Lucide.LogIn, "Увійти на сайт, щоб бачити ціни") }
                 }
                 val error = l.error
                 if (error != null && l.orders != null) item(key = "error") { Text(error, color = MaterialTheme.colorScheme.error) }
@@ -112,9 +107,9 @@ private fun ReportOrdersTab(vm: MainViewModel, s: OrdersState, shipping: Boolean
                     when {
                         l.loading && l.orders == null -> Loading()
                         l.unreadable -> Notice("Не вдалося розібрати звіт", "Можливо, Brain змінив його вигляд. Звіт можна переглянути повністю.",
-                            "Відкрити звіт") { vm.openLogisticsReport() }
-                        error != null -> if (l.orders == null) Notice("Не вдалося завантажити", error, "Повторити") { vm.retryOrders(s) }
-                        else -> Notice("Замовлень немає", "Змініть фільтр або оберіть більший період.")
+                            "Відкрити звіт", Lucide.TriangleAlert) { vm.openLogisticsReport() }
+                        error != null -> if (l.orders == null) Notice("Не вдалося завантажити", error, "Повторити", Lucide.TriangleAlert) { vm.retryOrders(s) }
+                        else -> Notice("Замовлень немає", "Змініть фільтр або оберіть більший період.", icon = Lucide.SearchX)
                     }
                 }
             }
@@ -122,12 +117,10 @@ private fun ReportOrdersTab(vm: MainViewModel, s: OrdersState, shipping: Boolean
     }
 }
 
-private fun stamp(time: Long) = java.time.Instant.ofEpochMilli(time).atZone(java.time.ZoneId.systemDefault()).format(DateTimeFormatter.ofPattern("dd.MM HH:mm"))
-
 @Composable
 private fun ReportOrderCard(o: ReportOrder, onClick: () -> Unit) = Panel(onClick = onClick) {
-    Heading("№ ${o.number}")
-    Muted("${o.created.format(dateTime)} · ${o.quantity} шт.", Modifier.padding(top = 2.dp, bottom = 8.dp))
+    OrderHead(if (o.left > 0) Lucide.Package else Lucide.PackageCheck, if (o.left > 0) MaterialTheme.colorScheme.tertiary else SHIPPING,
+        o.number, "${o.created.format(dateTime)} · ${o.quantity} шт.")
     ReportOrderTags(o)
     if (o.left > 0 && o.reservedUntil.isNotBlank()) Muted("Бронь до ${o.reservedUntil}", Modifier.padding(top = 8.dp))
     if (o.shipping.isNotBlank()) Muted("Відвантаження ${o.shipping}", Modifier.padding(top = 8.dp))
@@ -181,12 +174,28 @@ private fun shortDate(raw: String) = runCatching {
 }.getOrDefault(raw)
 
 @Composable
-private fun OrderCard(o: Order, onClick: () -> Unit) = Panel(onClick = onClick) {
-    Row(verticalAlignment = Alignment.CenterVertically) {
-        Heading("№ ${o.id}", Modifier.weight(1f))
-        Heading(money(o.amount, o.currency))
+private fun OrderHead(icon: ImageVector, tint: Color, number: String, about: String, amount: String = "") =
+    Row(Modifier.padding(bottom = 10.dp), Arrangement.spacedBy(12.dp), Alignment.CenterVertically) {
+        IconTile(icon, tint)
+        Column(Modifier.weight(1f)) {
+            FlowRow(Modifier.fillMaxWidth(), Arrangement.SpaceBetween) { Heading("№ $number", Modifier.padding(end = 12.dp)); if (amount.isNotEmpty()) Heading(amount) }
+            Muted(about)
+        }
     }
-    Muted("${shortDate(o.added)} · ${o.quantity} шт.", Modifier.padding(top = 2.dp, bottom = 8.dp))
+
+@Composable
+private fun OrderCard(o: Order, onClick: () -> Unit) = Panel(onClick = onClick) {
+    val c = MaterialTheme.colorScheme
+    val (icon, tint) = when (o.kind) {
+        OrderKind.Draft -> Lucide.FileText to c.secondary
+        OrderKind.Invoice -> Lucide.ReceiptText to c.secondary
+        OrderKind.Reserved -> Lucide.Clock to c.tertiary
+        OrderKind.Shipped -> Lucide.Truck to SHIPPING
+        OrderKind.Prepaid -> Lucide.CreditCard to SHIPPING
+        OrderKind.Preorder -> Lucide.CalendarClock to c.secondary
+        null -> Lucide.Package to c.secondary
+    }
+    OrderHead(icon, tint, o.id, "${shortDate(o.added)} · ${o.quantity} шт.", money(o.amount, o.currency))
     OrderTags(o)
     if (o.kind == OrderKind.Reserved && o.reservedDate.isNotBlank()) Muted("Бронь до ${o.reservedDate}", Modifier.padding(top = 8.dp))
     if (o.kind == OrderKind.Shipped && o.shippingDate.isNotBlank()) Muted("Відвантаження ${o.shippingDate}", Modifier.padding(top = 8.dp))
@@ -212,9 +221,9 @@ fun OrderDetailScreen(vm: MainViewModel, id: String) {
             OutlinedButton({ dialog = OrderDialog.Reserve }, Modifier.weight(1f), enabled = !vm.busy) {
                 Text(if (o.kind == OrderKind.Reserved) "Подовжити бронь" else "Забронювати", maxLines = 1, overflow = TextOverflow.Ellipsis)
             }
-            Button({ dialog = OrderDialog.Ship }, Modifier.weight(1f), enabled = !vm.busy) { Text("Відвантажити", maxLines = 1) }
+            Button({ dialog = OrderDialog.Ship }, Modifier.weight(1f), enabled = !vm.busy, contentPadding = PaddingValues(horizontal = 12.dp)) { ActionLabel(Lucide.Truck, "Відвантажити") }
         } else if (o != null && o.site) BottomActions {
-            OutlinedButton({ vm.open(Screen.Site(journal = true)) }, Modifier.fillMaxWidth()) { Text("Відкрити журнал на сайті") }
+            OutlinedButton({ vm.open(Screen.Site(journal = true)) }, Modifier.fillMaxWidth()) { ActionLabel(Lucide.Globe, "Відкрити журнал на сайті") }
         }
     }) { pad ->
         if (o == null) {
@@ -240,7 +249,7 @@ private fun OrderBody(vm: MainViewModel, o: Order, pad: PaddingValues, onClose: 
         verticalArrangement = Arrangement.spacedBy(12.dp)) {
         item {
             Panel {
-                Text(money(o.amount, o.currency), style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.SemiBold)
+                FitText(bigMoney(money(o.amount, o.currency)), 34.sp)
                 Spacer(Modifier.height(8.dp)); OrderTags(o); Spacer(Modifier.height(8.dp))
                 Fact("Зараз коштує", o.actualAmount?.let { money(it, o.currency) }.orEmpty())
                 Fact("Документ", o.document)
@@ -284,7 +293,7 @@ private fun OrderBody(vm: MainViewModel, o: Order, pad: PaddingValues, onClose: 
 
 @Composable
 private fun DateButton(text: String, onClick: () -> Unit) = OutlinedButton(onClick) {
-    Icon(Icons.Outlined.DateRange, null); Spacer(Modifier.width(8.dp)); Text(text)
+    ActionLabel(Lucide.CalendarDays, text)
 }
 
 @Composable

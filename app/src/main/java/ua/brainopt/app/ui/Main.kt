@@ -6,34 +6,41 @@ import android.content.ActivityNotFoundException
 import android.content.ClipData
 import android.content.Context
 import android.content.Intent
+import android.os.Build
 import android.webkit.WebView
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.*
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.*
 import androidx.compose.foundation.text.*
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.outlined.*
-import androidx.compose.material.icons.outlined.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.saveable.rememberSaveableStateHolder
 import androidx.compose.ui.*
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.clipToBounds
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.res.colorResource
+import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.semantics.*
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.*
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.*
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.core.content.FileProvider
+import com.composables.icons.lucide.*
 import ua.brainopt.app.*
+import ua.brainopt.app.R
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import java.io.File
-import java.text.SimpleDateFormat
-import java.util.Date
-import java.util.Locale
 
 @Composable
 fun Root(vm: MainViewModel) {
@@ -46,24 +53,29 @@ fun Root(vm: MainViewModel) {
     }
     Box(Modifier.fillMaxSize().background(MaterialTheme.colorScheme.background)) {
         if (vm.login == null) Surface { LoginScreen(vm) } else {
-            BackHandler(vm.stack.isNotEmpty() || vm.tab != Tab.Orders) {
+            BackHandler(vm.stack.isNotEmpty() || vm.tab != Tab.Home) {
                 when {
                     vm.stack.isNotEmpty() -> vm.back()
                     vm.tab == Tab.Catalog && vm.shownSearch.isNotEmpty() -> { vm.clearSearch(); vm.runSearch() }
                     vm.tab == Tab.Catalog && vm.path.isNotEmpty() -> vm.categoryUp()
-                    else -> vm.tab = Tab.Orders
+                    else -> vm.tab = Tab.Home
                 }
             }
             val holder = rememberSaveableStateHolder()
             val screen = vm.stack.lastOrNull()
-            holder.SaveableStateProvider(screen?.let { "${vm.stack.size}$it" } ?: "home") {
+            val keys = vm.stack.mapIndexed { i, s -> "${i + 1}$s" }
+            // Закритий екран забуває прокрутку й фільтр: наступного разу він відкриється так, як його попросили.
+            val opened = remember { mutableSetOf<String>() }
+            LaunchedEffect(keys) { (opened - keys.toSet()).forEach(holder::removeState); opened.clear(); opened += keys }
+            holder.SaveableStateProvider(keys.lastOrNull() ?: "home") {
                 when (screen) {
                     null -> Home(vm)
                     is Screen.OrderDetail -> OrderDetailScreen(vm, screen.id)
                     is Screen.ReportOrderDetail -> ReportOrderScreen(vm, screen.number)
                     is Screen.ProductDetail -> ProductScreen(vm, screen.id)
-                    is Screen.Report -> ReportScreen(vm, screen.type)
+                    is Screen.Report -> ReportScreen(vm, screen.type, screen.filter)
                     is Screen.Site -> SiteScreen(vm, screen.journal)
+                    Screen.Cart -> CartScreen(vm)
                     Screen.Checkout -> CheckoutScreen(vm)
                     Screen.Account -> AccountScreen(vm)
                 }
@@ -75,31 +87,57 @@ fun Root(vm: MainViewModel) {
 }
 
 private val Tab.icon: ImageVector get() = when (this) {
-    Tab.Orders -> Icons.AutoMirrored.Outlined.ReceiptLong
-    Tab.Shipments -> Icons.Outlined.LocalShipping
-    Tab.Catalog -> Icons.Outlined.GridView
-    Tab.Cart -> Icons.Outlined.ShoppingCart
-    Tab.Reports -> Icons.Outlined.Assessment
+    Tab.Home -> Lucide.House
+    Tab.Orders -> Lucide.ReceiptText
+    Tab.Shipments -> Lucide.Truck
+    Tab.Catalog -> Lucide.LayoutGrid
+    Tab.Reports -> Lucide.ChartColumn
+}
+
+/** Кошик угорі, щоб він був під рукою на будь-якій вкладці. */
+@Composable
+fun CartButton(vm: MainViewModel) {
+    val n = vm.cart.size
+    // Для TalkBack кнопка й число — одне ціле, інакше число закривало б кнопку.
+    Box(Modifier.clearAndSetSemantics {
+        contentDescription = if (n > 0) "Кошик, товарів: $n" else "Кошик"
+        role = Role.Button
+        onClick { vm.open(Screen.Cart); true }
+    }) {
+        IconButton({ vm.open(Screen.Cart) }) { Icon(Lucide.ShoppingCart, null) }
+        // Поруч із кнопкою, а не всередині: кругла кнопка обрізала б двозначне число.
+        if (n > 0) Badge(Modifier.align(Alignment.TopStart).offset(24.dp, 8.dp),
+            containerColor = MaterialTheme.colorScheme.primary, contentColor = MaterialTheme.colorScheme.onPrimary) { Text("$n") }
+    }
 }
 
 @Composable
 private fun Home(vm: MainViewModel) {
     LaunchedEffect(Unit) { if (!vm.cartLoaded) vm.loadCart() }
     val tabs = rememberSaveableStateHolder()
+    val c = MaterialTheme.colorScheme
+    // П'ять підписів займають усю ширину, тож більший шрифт телефону їх обрізав би. «Відвантаження» на вузькому екрані
+    // трохи ширше за свою вкладку й заходить у проміжок між ними.
+    val label = with(LocalDensity.current) { (if (LocalConfiguration.current.screenWidthDp < 350) 9.dp else 10.dp).toSp() }
     Scaffold(
         topBar = {
-            TopAppBar({ Text(vm.tab.title, fontWeight = FontWeight.SemiBold) }, actions = {
+            TopAppBar({ Text(if (vm.tab == Tab.Home) "Опт Замовлення" else vm.tab.title, maxLines = 1, overflow = TextOverflow.Ellipsis) }, actions = {
+                CartButton(vm)
                 IconButton({ vm.open(Screen.Account) }) {
-                    BadgedBox({ if (vm.update != null) Badge() }) { Icon(Icons.Outlined.AccountCircle, "Обліковий запис") }
+                    BadgedBox({ if (vm.update != null) Badge(containerColor = c.tertiary) }) { Icon(Lucide.CircleUserRound, "Обліковий запис") }
                 }
             })
         },
         bottomBar = {
-            NavigationBar {
-                Tab.entries.forEach { t ->
-                    NavigationBarItem(vm.tab == t, { vm.tab = t }, {
-                        BadgedBox({ if (t == Tab.Cart && vm.cart.isNotEmpty()) Badge { Text("${vm.cart.size}") } }) { Icon(t.icon, null) }
-                    }, label = { Text(t.title, maxLines = 1, softWrap = false, fontSize = 10.sp, letterSpacing = 0.sp) })
+            Column {
+                Hairline()
+                NavigationBar(containerColor = c.surfaceContainerLow, tonalElevation = 0.dp) {
+                    Tab.entries.forEach { t ->
+                        NavigationBarItem(vm.tab == t, { vm.tab = t }, { Icon(t.icon, null, Modifier.size(22.dp)) },
+                            label = { Text(t.title, Modifier.wrapContentWidth(unbounded = true), maxLines = 1, softWrap = false, fontSize = label, letterSpacing = 0.sp) },
+                            colors = NavigationBarItemDefaults.colors(selectedIconColor = c.primary, selectedTextColor = c.onSurface,
+                                indicatorColor = c.primaryContainer, unselectedIconColor = c.onSurfaceVariant, unselectedTextColor = c.onSurfaceVariant))
+                    }
                 }
             }
         },
@@ -109,10 +147,10 @@ private fun Home(vm: MainViewModel) {
             if (u != null && !vm.updateBannerHidden) UpdateBanner(u.version, { vm.open(Screen.Account) }) { vm.updateBannerHidden = true }
             tabs.SaveableStateProvider(vm.tab.name) {
                 when (vm.tab) {
+                    Tab.Home -> HomeTab(vm)
                     Tab.Orders -> OrdersTab(vm, vm.orders, false)
                     Tab.Shipments -> OrdersTab(vm, vm.shipments, true)
                     Tab.Catalog -> CatalogTab(vm)
-                    Tab.Cart -> CartTab(vm)
                     Tab.Reports -> ReportsTab(vm)
                 }
             }
@@ -128,15 +166,18 @@ private fun LoginScreen(vm: MainViewModel) {
     val ready = user.isNotBlank() && pass.isNotEmpty() && !vm.busy
     Column(Modifier.fillMaxSize().systemBarsPadding().imePadding().verticalScroll(rememberScrollState()).padding(24.dp),
         verticalArrangement = Arrangement.spacedBy(14.dp, Alignment.CenterVertically)) {
-        Text("Опт Замовлення", style = MaterialTheme.typography.headlineMedium, fontWeight = FontWeight.SemiBold)
+        Image(painterResource(R.drawable.ic_fg), null, Modifier.size(84.dp).clip(MaterialTheme.shapes.extraLarge).background(colorResource(R.color.icon_bg)))
+        Text("Опт Замовлення", style = MaterialTheme.typography.headlineMedium)
         Muted("Увійдіть з логіном і паролем порталу opt.brain.com.ua. Потрібен обліковий запис зі статусом «Адміністратор».")
         OutlinedTextField(user, { user = it }, Modifier.fillMaxWidth(), label = { Text("Логін або e-mail") }, singleLine = true,
+            leadingIcon = { Icon(Lucide.User, null, Modifier.size(20.dp)) }, shape = MaterialTheme.shapes.medium, colors = fieldColors(),
             keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Email, imeAction = ImeAction.Next))
         OutlinedTextField(pass, { pass = it }, Modifier.fillMaxWidth(), label = { Text("Пароль") }, singleLine = true,
+            leadingIcon = { Icon(Lucide.Lock, null, Modifier.size(20.dp)) }, shape = MaterialTheme.shapes.medium, colors = fieldColors(),
             visualTransformation = if (visible) VisualTransformation.None else PasswordVisualTransformation(),
             trailingIcon = {
                 IconButton({ visible = !visible }) {
-                    Icon(if (visible) Icons.Outlined.VisibilityOff else Icons.Outlined.Visibility, if (visible) "Сховати пароль" else "Показати пароль")
+                    Icon(if (visible) Lucide.EyeOff else Lucide.Eye, if (visible) "Сховати пароль" else "Показати пароль", Modifier.size(20.dp))
                 }
             },
             keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password, imeAction = ImeAction.Done),
@@ -155,19 +196,24 @@ private fun AccountScreen(vm: MainViewModel) {
     var leaving by remember { mutableStateOf(false) }
     SubScreen("Обліковий запис", vm::back) { pad ->
         Column(Modifier.padding(pad).verticalScroll(rememberScrollState()).padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
-            Panel { Muted("Ви увійшли як"); Heading(vm.login.orEmpty()) }
-            if (vm.currencies.isNotEmpty()) Panel { Heading("Курси Brain"); vm.currencies.forEach { Fact(it.name, it.value) } }
-            if (vm.siteOn || vm.ordersDenied) Panel {
-                Heading("Сайт Brain")
+            Panel {
+                Row(horizontalArrangement = Arrangement.spacedBy(14.dp), verticalAlignment = Alignment.CenterVertically) {
+                    IconTile(Lucide.User, size = 44.dp)
+                    Column(Modifier.weight(1f)) { Muted("Ви увійшли як"); Heading(vm.login.orEmpty()) }
+                }
+            }
+            if (vm.currencies.isNotEmpty()) Panel { IconHeading(Lucide.Coins, "Курси Brain"); vm.currencies.forEach { Fact(it.name, it.value) } }
+            if (vm.siteOn || vm.ordersDenied || vm.home.needSite) Panel {
+                IconHeading(Lucide.Globe, "Сайт Brain")
                 Muted(if (vm.siteOn) "Вхід виконано. Замовлення і звіти, яких Brain не дає через API, додаток бере із сайту."
                     else "Увійдіть, щоб бачити всі замовлення з цінами та звіти, яких немає в API.", Modifier.padding(vertical = 6.dp))
                 if (vm.siteOn) {
-                    OutlinedButton({ vm.open(Screen.Site(journal = true)) }, Modifier.fillMaxWidth()) { Text("Відкрити сайт") }
+                    OutlinedButton({ vm.open(Screen.Site(journal = true)) }, Modifier.fillMaxWidth()) { ActionLabel(Lucide.Globe, "Відкрити сайт") }
                     TextButton(vm::siteSignOut, Modifier.fillMaxWidth()) { Text("Вийти із сайту") }
-                } else Button({ vm.open(Screen.Site(journal = false)) }, Modifier.fillMaxWidth()) { Text("Увійти на сайт") }
+                } else Button({ vm.open(Screen.Site(journal = false)) }, Modifier.fillMaxWidth()) { ActionLabel(Lucide.LogIn, "Увійти на сайт") }
             }
             UpdatePanel(vm)
-            OutlinedButton({ leaving = true }, Modifier.fillMaxWidth()) { Text("Вийти") }
+            OutlinedButton({ leaving = true }, Modifier.fillMaxWidth()) { ActionLabel(Lucide.LogOut, "Вийти") }
         }
     }
     if (leaving) Confirm("Вийти з облікового запису?", "Збережений вхід, вхід на сайт і завантажені звіти буде видалено з телефону.", "Вийти",
@@ -175,18 +221,23 @@ private fun AccountScreen(vm: MainViewModel) {
 }
 
 @Composable
+private fun IconHeading(icon: ImageVector, text: String) = Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+    Icon(icon, null, Modifier.size(20.dp), tint = MaterialTheme.colorScheme.primary); Heading(text)
+}
+
+@Composable
 private fun UpdateBanner(version: String, onOpen: () -> Unit, onHide: () -> Unit) = Surface(color = MaterialTheme.colorScheme.primaryContainer) {
     Row(Modifier.fillMaxWidth().padding(start = 16.dp, end = 4.dp), verticalAlignment = Alignment.CenterVertically) {
-        Icon(Icons.Outlined.SystemUpdate, null, Modifier.size(20.dp))
+        Icon(Lucide.CloudDownload, null, Modifier.size(20.dp))
         Text("Доступна версія $version", Modifier.weight(1f).padding(horizontal = 10.dp), style = MaterialTheme.typography.bodyMedium)
         TextButton(onOpen) { Text("Оновити") }
-        IconButton(onHide) { Icon(Icons.Outlined.Close, "Сховати") }
+        IconButton(onHide) { Icon(Lucide.X, "Сховати", Modifier.size(20.dp)) }
     }
 }
 
 @Composable
 private fun UpdatePanel(vm: MainViewModel) = Panel {
-    Heading("Оновлення")
+    IconHeading(Lucide.CloudDownload, "Оновлення")
     val u = vm.update
     val progress = vm.updateProgress
     if (u == null) {
@@ -201,7 +252,7 @@ private fun UpdatePanel(vm: MainViewModel) = Panel {
         if (progress != null) {
             LinearProgressIndicator({ progress }, Modifier.fillMaxWidth().padding(vertical = 10.dp))
             Muted("Завантаження ${(progress * 100).toInt()}%")
-        } else Button(vm::installUpdate, Modifier.fillMaxWidth().padding(top = 4.dp)) { Text("Завантажити й встановити") }
+        } else Button(vm::installUpdate, Modifier.fillMaxWidth().padding(top = 4.dp)) { ActionLabel(Lucide.Download, "Завантажити й встановити") }
     }
     vm.updateError?.let { Text(it, Modifier.padding(top = 8.dp), color = MaterialTheme.colorScheme.error) }
     Muted("Нові версії публікуються на github.com/${BuildConfig.UPDATE_REPO}", Modifier.padding(top = 8.dp))
@@ -209,17 +260,47 @@ private fun UpdatePanel(vm: MainViewModel) = Panel {
 
 @Composable
 private fun ReportsTab(vm: MainViewModel) = LazyColumn(Modifier.fillMaxSize(),
-    contentPadding = PaddingValues(16.dp, 4.dp, 16.dp, 24.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+    contentPadding = PaddingValues(16.dp, 0.dp, 16.dp, 24.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
     ReportType.entries.groupBy { it.group }.forEach { (group, types) ->
-        item(key = group) { Heading(group, Modifier.padding(top = 10.dp, bottom = 2.dp)) }
-        items(types, key = { it.name }) { t ->
-            Panel(onClick = { vm.open(Screen.Report(t)) }) {
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Text(t.title, Modifier.weight(1f)); Icon(Icons.AutoMirrored.Outlined.KeyboardArrowRight, null)
+        item(key = group) {
+            val c = MaterialTheme.colorScheme
+            val tint = when (group) { "Відвантаження" -> SHIPPING; "Розрахунки" -> c.primary; "Комісія" -> c.tertiary; "Продажі" -> SELLING; else -> c.secondary }
+            Column {
+                Heading(group, Modifier.padding(4.dp, 10.dp, 4.dp, 10.dp))
+                Group {
+                    Column {
+                        types.forEachIndexed { i, t ->
+                            if (i > 0) Hairline(Modifier.padding(start = 66.dp))
+                            LinkRow(t.icon, t.title, tint = tint) { vm.open(Screen.Report(t)) }
+                        }
+                    }
                 }
             }
         }
     }
+}
+
+private val ReportType.icon: ImageVector get() = when (this) {
+    ReportType.ShipBalanceShort -> Lucide.PackageCheck
+    ReportType.ShipBalance -> Lucide.Package
+    ReportType.Postal -> Lucide.Mail
+    ReportType.Reserves -> Lucide.Clock
+    ReportType.Logistics -> Lucide.Truck
+    ReportType.PaymentSchedule -> Lucide.CalendarClock
+    ReportType.ClientCard, ReportType.ComCard -> Lucide.Wallet
+    ReportType.Payments, ReportType.ComPayments -> Lucide.Landmark
+    ReportType.Bonuses -> Lucide.Gift
+    ReportType.Warranty, ReportType.ComWarranty -> Lucide.ShieldCheck
+    ReportType.Rejects, ReportType.ComRejects -> Lucide.PackageX
+    ReportType.RejectMoves -> Lucide.Repeat
+    ReportType.Serials -> Lucide.Barcode
+    ReportType.B2b -> Lucide.Building2
+    ReportType.Lenovo -> Lucide.Laptop
+    ReportType.ComSales -> Lucide.BadgePercent
+    ReportType.ComProcessing -> Lucide.Hourglass
+    ReportType.ComBalance -> Lucide.PackageOpen
+    ReportType.ComReturns -> Lucide.Undo2
+    ReportType.ComDocs -> Lucide.FileClock
 }
 
 private fun shareXls(context: Context, file: File, onNoApp: () -> Unit) {
@@ -234,7 +315,7 @@ private fun shareXls(context: Context, file: File, onNoApp: () -> Unit) {
 }
 
 @Composable
-private fun ReportScreen(vm: MainViewModel, type: ReportType) {
+private fun ReportScreen(vm: MainViewModel, type: ReportType, filter: CardFilter) {
     val s = vm.report(type)
     val context = LocalContext.current
     LaunchedEffect(type, vm.siteOn) {
@@ -244,12 +325,16 @@ private fun ReportScreen(vm: MainViewModel, type: ReportType) {
             s.html == null && !s.loading -> vm.openSaved(type)
         }
     }
+    val paper = MaterialTheme.colorScheme.background.toArgb()
     var asSite by rememberSaveable { mutableStateOf(false) }
+    val choice = rememberSaveable(saver = CardChoice.Saver) { CardChoice(filter) }
     SubScreen(type.title, vm::back, bottom = {
         BottomActions {
-            OutlinedButton({ vm.loadReport(type, true) }, Modifier.weight(1f), enabled = !s.loading) { Text(if (s.html == null) "Показати" else "Оновити") }
+            OutlinedButton({ vm.loadReport(type, true) }, Modifier.weight(1f), enabled = !s.loading) {
+                if (s.html == null) ActionLabel(Lucide.Eye, "Показати") else ActionLabel(Lucide.RefreshCw, "Оновити")
+            }
             Button({ vm.exportXls(type) { f -> shareXls(context, f) { vm.message = "На телефоні немає додатка для Excel-файлів" } } },
-                Modifier.weight(1f), enabled = !vm.busy && !s.loading) { Text("Excel") }
+                Modifier.weight(1f), enabled = !vm.busy && !s.loading) { ActionLabel(Lucide.FileSpreadsheet, "Excel") }
         }
     }) { pad ->
         Column(Modifier.padding(pad).fillMaxSize(), verticalArrangement = Arrangement.spacedBy(6.dp)) {
@@ -257,10 +342,10 @@ private fun ReportScreen(vm: MainViewModel, type: ReportType) {
             if (s.loading) LinearProgressIndicator(Modifier.fillMaxWidth())
             if (s.needSite) Notice("Цей звіт Brain дає лише на сайті",
                 "Увійдіть на сайт Brain у вікні додатка, і звіти, яких немає в API, додаток братиме звідти, лише для перегляду.",
-                "Увійти на сайт") { vm.open(Screen.Site(journal = false)) }
+                "Увійти на сайт", Lucide.Globe) { vm.open(Screen.Site(journal = false)) }
             else s.error?.let { Text(it, Modifier.padding(horizontal = 16.dp), color = MaterialTheme.colorScheme.error) }
             if (s.html == null && !s.loading && !vm.busy && s.error == null) Notice("Оберіть період",
-                "Brain видає один тип звіту раз на 5 хвилин, тому одразу вирішіть: переглянути тут чи отримати файл Excel.")
+                "Brain видає один тип звіту раз на 5 хвилин, тому одразу вирішіть: переглянути тут чи отримати файл Excel.", icon = Lucide.CalendarRange)
             val html = s.html
             val shown = s.shown
             // Картку розбираємо поза головним потоком: за три місяці це сотні рядків.
@@ -269,21 +354,20 @@ private fun ReportScreen(vm: MainViewModel, type: ReportType) {
             }
             val card = parsed?.takeIf { it.first == html }
             if (html != null && shown != null) {
-                val time = SimpleDateFormat("dd.MM HH:mm", Locale.ROOT).format(Date(s.loadedAt))
-                Muted("${shown.from.format(apiDate)} – ${shown.to.format(apiDate)}, станом на $time" + if (s.fromSite) ", із сайту Brain" else "",
+                Muted("${shown.from.format(apiDate)} – ${shown.to.format(apiDate)}, станом на ${stamp(s.loadedAt)}" + if (s.fromSite) ", із сайту Brain" else "",
                     Modifier.padding(horizontal = 16.dp))
                 if (type.card && html.isNotBlank() && card != null) {
                     if (card.second == null) Muted("Не вдалося надійно розібрати картку, тому вона показана так, як її видає Brain.",
                         Modifier.padding(horizontal = 16.dp))
                     else Row(Modifier.padding(horizontal = 16.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        FilterChip(!asSite, { asSite = false }, { Text("Картка") })
-                        FilterChip(asSite, { asSite = true }, { Text("Як на сайті") })
+                        Choice(!asSite, "Картка", Lucide.Wallet) { asSite = false }
+                        Choice(asSite, "Як на сайті", Lucide.Globe) { asSite = true }
                     }
                 }
                 val customer = card?.second
                 if (type.card && html.isNotBlank() && card == null) Loading()
-                else if (customer != null && !asSite) CustomerCardView(vm, type, customer, Modifier.weight(1f).fillMaxWidth())
-                else if (html.isBlank()) Notice("За цей період даних немає") else AndroidView(
+                else if (customer != null && !asSite) CustomerCardView(vm, type, customer, shown, choice, Modifier.weight(1f).fillMaxWidth())
+                else if (html.isBlank()) Notice("За цей період даних немає", icon = Lucide.Inbox) else AndroidView(
                     { ctx ->
                         WebView(ctx).apply {
                             settings.javaScriptEnabled = false
@@ -294,9 +378,12 @@ private fun ReportScreen(vm: MainViewModel, type: ReportType) {
                             settings.loadWithOverviewMode = true
                             settings.builtInZoomControls = true
                             settings.displayZoomControls = false
+                            // Android 13+ сам затемнює звіт, на старіших він лишається білим аркушем.
+                            if (Build.VERSION.SDK_INT >= 33) { settings.isAlgorithmicDarkeningAllowed = true; setBackgroundColor(paper) }
                         }
                     },
-                    Modifier.weight(1f).fillMaxWidth(),
+                    // WebView інколи малює й за своїми межами, поверх кнопок періоду.
+                    Modifier.weight(1f).fillMaxWidth().clipToBounds(),
                     update = { if (it.tag != html) { it.tag = html; it.loadDataWithBaseURL(null, page(html), "text/html", "utf-8", null) } },
                 )
             }

@@ -8,6 +8,14 @@ import java.time.format.DateTimeFormatter
 
 enum class CardKind { Sale, Payment, Commission, Services, Other }
 
+enum class CardFilter(val title: String, val kinds: Set<CardKind>) {
+    All("Усі", CardKind.entries.toSet()),
+    Sales("Накладні", setOf(CardKind.Sale)),
+    Payments("Оплати", setOf(CardKind.Payment)),
+    Commission("Комісія", setOf(CardKind.Commission, CardKind.Services)),
+    Other("Інше", setOf(CardKind.Other)),
+}
+
 data class CardLine(val code: String, val name: String, val quantity: BigDecimal, val price: BigDecimal)
 
 /** Документ картки клієнта. Суми у валюті договору: прихід збільшує сальдо, розхід зменшує. */
@@ -35,6 +43,13 @@ data class CardContract(val name: String, val docs: List<CardDoc>, val balance: 
     val opening: BigDecimal get() = docs.firstOrNull()?.let { it.balance - it.income + it.expense } ?: balance
 
     fun of(kind: CardKind) = docs.filter { it.kind == kind }
+
+    /** Сальдо на кінець кожного дня періоду. Документи в звіті йдуть за датою. */
+    fun daily(from: LocalDate, to: LocalDate): List<BigDecimal> {
+        val end = docs.associate { it.date to it.balance }
+        var now = opening
+        return generateSequence(from) { it.plusDays(1) }.takeWhile { it <= to }.map { day -> now = end[day] ?: now; now }.toList()
+    }
 }
 
 /**

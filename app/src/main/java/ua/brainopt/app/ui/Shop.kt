@@ -5,13 +5,10 @@ package ua.brainopt.app.ui
 import androidx.compose.foundation.*
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.*
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.outlined.*
-import androidx.compose.material.icons.outlined.*
 import androidx.compose.material3.*
-import androidx.compose.material3.pulltorefresh.PullToRefreshBox
 import androidx.compose.runtime.*
 import androidx.compose.ui.*
 import androidx.compose.ui.draw.clip
@@ -22,7 +19,9 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.*
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import coil.compose.AsyncImage
+import com.composables.icons.lucide.*
 import ua.brainopt.app.*
 
 @Composable
@@ -35,7 +34,7 @@ fun CatalogTab(vm: MainViewModel) {
         SearchField(vm.search, if (current == null) "Назва, артикул або код" else "Пошук у «${current.name}»",
             { vm.search = it }, vm::runSearch, { vm.clearSearch(); vm.runSearch() })
         if (current != null) Row(Modifier.padding(horizontal = 4.dp), verticalAlignment = Alignment.CenterVertically) {
-            IconButton(vm::categoryUp) { Icon(Icons.AutoMirrored.Outlined.ArrowBack, "До попередньої категорії") }
+            IconButton(vm::categoryUp) { Icon(Lucide.ArrowLeft, "До попередньої категорії") }
             Heading(current.name, Modifier.weight(1f))
             if (children.isNotEmpty() && !showProducts) TextButton(vm::showAllInCategory) { Text("Усі товари") }
         }
@@ -52,20 +51,26 @@ fun CatalogTab(vm: MainViewModel) {
                 items(children, key = { it.id }) { c ->
                     Panel(onClick = { vm.openCategory(c) }) {
                         Row(verticalAlignment = Alignment.CenterVertically) {
-                            Text(c.name, Modifier.weight(1f)); Icon(Icons.AutoMirrored.Outlined.KeyboardArrowRight, null)
+                            Text(c.name, Modifier.weight(1f)); Chevron()
                         }
                     }
                 }
                 if (vm.categoriesLoading) item { Loading() }
-                vm.categoriesError?.let { item { Notice("Не вдалося завантажити каталог", it, "Повторити", vm::loadCategories) } }
+                vm.categoriesError?.let { item { Notice("Не вдалося завантажити каталог", it, "Повторити", Lucide.TriangleAlert, vm::loadCategories) } }
             }
         }
     }
 }
 
+/** Фото Brain зняті на білому тлі, тож біле воно лише тоді, коли фото вже є. */
 @Composable
-private fun ProductImage(url: String, modifier: Modifier) = AsyncImage(
-    url.ifBlank { null }, null, modifier.clip(RoundedCornerShape(8.dp)).background(Color.White), contentScale = ContentScale.Fit)
+private fun ProductImage(url: String, modifier: Modifier) {
+    var loaded by remember(url) { mutableStateOf(false) }
+    Box(modifier.clip(RoundedCornerShape(12.dp)).background(if (loaded) Color.White else MaterialTheme.colorScheme.surfaceContainerHigh), Alignment.Center) {
+        if (!loaded) Icon(Lucide.Image, null, Modifier.size(28.dp), tint = MaterialTheme.colorScheme.outline)
+        if (url.isNotBlank()) AsyncImage(url, null, Modifier.fillMaxSize(), onSuccess = { loaded = true }, contentScale = ContentScale.Fit)
+    }
+}
 
 @Composable
 private fun ProductCard(p: Product, onClick: () -> Unit) = Panel(onClick = onClick) {
@@ -85,11 +90,11 @@ private fun ProductCard(p: Product, onClick: () -> Unit) = Panel(onClick = onCli
 @Composable
 fun QuantityStepper(value: Int, step: Int, enabled: Boolean, onChange: (Int) -> Unit) {
     var editing by remember { mutableStateOf(false) }
-    Row(Modifier.border(1.dp, MaterialTheme.colorScheme.outlineVariant, RoundedCornerShape(10.dp)), verticalAlignment = Alignment.CenterVertically) {
-        IconButton({ onChange(value - step) }, enabled = enabled && value - step >= 1) { Icon(Icons.Outlined.Remove, "Менше") }
+    Row(Modifier.border(1.dp, MaterialTheme.colorScheme.outlineVariant, CircleShape), verticalAlignment = Alignment.CenterVertically) {
+        IconButton({ onChange(value - step) }, enabled = enabled && value - step >= 1) { Icon(Lucide.Minus, "Менше", Modifier.size(20.dp)) }
         Text("$value", Modifier.widthIn(min = 32.dp).clickable(enabled) { editing = true }.padding(vertical = 12.dp),
             textAlign = TextAlign.Center, fontWeight = FontWeight.SemiBold)
-        IconButton({ onChange(value + step) }, enabled = enabled) { Icon(Icons.Outlined.Add, "Більше") }
+        IconButton({ onChange(value + step) }, enabled = enabled) { Icon(Lucide.Plus, "Більше", Modifier.size(20.dp)) }
     }
     if (editing) {
         var text by remember { mutableStateOf("$value") }
@@ -110,11 +115,11 @@ fun ProductScreen(vm: MainViewModel, id: String) {
     val step = p?.packSize?.coerceAtLeast(1) ?: 1
     var qty by remember(step) { mutableIntStateOf(step) }
     val inCart = vm.cart.firstOrNull { it.productId == id }?.quantity ?: 0
-    SubScreen(p?.code ?: "Товар", vm::back, bottom = {
+    SubScreen(p?.code ?: "Товар", vm::back, actions = { CartButton(vm) }, bottom = {
         if (p != null && p.buyable) BottomActions {
             QuantityStepper(qty, step, !vm.busy) { qty = it }
             Button({ vm.addToCart(p, qty) }, Modifier.weight(1f), enabled = !vm.busy) {
-                Text(if (inCart > 0) "Додати ще" else "У кошик")
+                ActionLabel(Lucide.ShoppingCart, if (inCart > 0) "Додати ще" else "У кошик")
             }
         }
     }) { pad ->
@@ -122,7 +127,7 @@ fun ProductScreen(vm: MainViewModel, id: String) {
             verticalArrangement = Arrangement.spacedBy(12.dp)) {
             if (p == null) item {
                 val error = vm.detailError
-                if (error != null) Notice("Не вдалося завантажити товар", error, "Повторити") { vm.loadProduct(id) } else Loading()
+                if (error != null) Notice("Не вдалося завантажити товар", error, "Повторити", Lucide.TriangleAlert) { vm.loadProduct(id) } else Loading()
             } else {
                 item { ProductImage(p.largeImage.ifBlank { p.image }, Modifier.fillMaxWidth().height(240.dp)) }
                 item {
@@ -143,7 +148,7 @@ fun ProductScreen(vm: MainViewModel, id: String) {
 @Composable
 private fun PricePanel(p: Product, inCart: Int) = Panel {
     if (p.buyable) {
-        Text(money(p.priceUah, "UAH"), style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.SemiBold)
+        FitText(bigMoney(money(p.priceUah, "UAH")), 34.sp)
         Muted(money(p.price, "USD"))
     } else Text("Brain не дозволяє вам купувати цю групу товарів. Зверніться до менеджера.")
     if (p.retailUah.signum() > 0) Fact("Роздрібна ціна", money(p.retailUah, "UAH"))
@@ -158,34 +163,33 @@ private fun PricePanel(p: Product, inCart: Int) = Panel {
 }
 
 @Composable
-fun CartTab(vm: MainViewModel) {
+fun CartScreen(vm: MainViewModel) {
     LaunchedEffect(Unit) { vm.loadCart() }
     var clearing by remember { mutableStateOf(false) }
-    Column(Modifier.fillMaxSize()) {
-        PullToRefreshBox(vm.cartLoading && vm.cart.isNotEmpty(), vm::loadCart, Modifier.weight(1f)) {
+    SubScreen("Кошик", vm::back, actions = {
+        if (vm.cart.isNotEmpty()) IconButton({ clearing = true }, enabled = !vm.busy) { Icon(Lucide.Trash2, "Очистити кошик") }
+    }, bottom = {
+        if (vm.cart.isNotEmpty()) BottomActions {
+            Column(Modifier.weight(1f)) {
+                Heading(money(vm.cart.sumOf { it.priceUah * it.quantity.toBigDecimal() }, "UAH"))
+                Muted(money(vm.cart.sumOf { it.price * it.quantity.toBigDecimal() }, "USD"))
+            }
+            Button({ vm.open(Screen.Checkout) }, enabled = !vm.busy) { Text("Оформити") }
+        }
+    }) { pad ->
+        Refreshable(vm.cartLoading, vm.cart.isNotEmpty(), vm::loadCart, Modifier.padding(pad).fillMaxSize()) {
             LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(16.dp, 4.dp, 16.dp, 24.dp),
                 verticalArrangement = Arrangement.spacedBy(10.dp)) {
                 items(vm.cart, key = { it.productId }) { CartRow(vm, it) }
                 val error = vm.cartError
                 when {
-                    error != null -> item { Notice("Не вдалося завантажити кошик", error, "Повторити", vm::loadCart) }
-                    vm.cart.isNotEmpty() -> item {
-                        TextButton({ clearing = true }, Modifier.fillMaxWidth(), enabled = !vm.busy) { Text("Очистити кошик") }
-                    }
+                    error != null -> item { Notice("Не вдалося завантажити кошик", error, "Повторити", Lucide.TriangleAlert, vm::loadCart) }
+                    vm.cart.isNotEmpty() -> Unit
                     vm.cartLoaded && !vm.cartLoading -> item {
-                        Notice("Кошик порожній", "Кошик спільний із сайтом opt.brain.com.ua.", "Відкрити каталог") { vm.tab = Tab.Catalog }
+                        Notice("Кошик порожній", "Кошик спільний із сайтом opt.brain.com.ua.", "Відкрити каталог", Lucide.ShoppingCart) { vm.show(Tab.Catalog) }
                     }
                     else -> item { Loading() }
                 }
-            }
-        }
-        if (vm.cart.isNotEmpty()) Surface(shadowElevation = 8.dp) {
-            Row(Modifier.fillMaxWidth().padding(16.dp, 12.dp), verticalAlignment = Alignment.CenterVertically) {
-                Column(Modifier.weight(1f)) {
-                    Heading(money(vm.cart.sumOf { it.priceUah * it.quantity.toBigDecimal() }, "UAH"))
-                    Muted(money(vm.cart.sumOf { it.price * it.quantity.toBigDecimal() }, "USD"))
-                }
-                Button({ vm.open(Screen.Checkout) }, enabled = !vm.busy) { Text("Оформити") }
             }
         }
     }
@@ -202,7 +206,7 @@ private fun CartRow(vm: MainViewModel, i: CartItem) = Panel {
         QuantityStepper(i.quantity, 1, !vm.busy) { vm.setQuantity(i, it) }
         Text(money(i.priceUah * i.quantity.toBigDecimal(), "UAH"), Modifier.weight(1f).padding(horizontal = 8.dp),
             fontWeight = FontWeight.SemiBold, textAlign = TextAlign.End)
-        IconButton({ vm.setQuantity(i, 0) }, enabled = !vm.busy) { Icon(Icons.Outlined.Delete, "Видалити") }
+        IconButton({ vm.setQuantity(i, 0) }, enabled = !vm.busy) { Icon(Lucide.Trash2, "Видалити", Modifier.size(20.dp), tint = MaterialTheme.colorScheme.onSurfaceVariant) }
     }
 }
 
@@ -212,7 +216,7 @@ private fun <T> Picker(label: String, value: String, options: List<T>, title: (T
     Panel(onClick = { open = true }) {
         Muted(label)
         Row(verticalAlignment = Alignment.CenterVertically) {
-            Text(value, Modifier.weight(1f)); Icon(Icons.Outlined.KeyboardArrowDown, null)
+            Text(value, Modifier.weight(1f)); Icon(Lucide.ChevronDown, null, Modifier.size(20.dp), tint = MaterialTheme.colorScheme.outline)
         }
     }
     if (open) ModalBottomSheet({ open = false }, sheetState = rememberModalBottomSheetState(true)) {
@@ -232,7 +236,11 @@ private fun <T> Picker(label: String, value: String, options: List<T>, title: (T
 
 @Composable
 fun CheckoutScreen(vm: MainViewModel) {
-    LaunchedEffect(Unit) { vm.loadDirs() }
+    LaunchedEffect(Unit) {
+        vm.loadDirs()
+        // Підказка внизу залежить від того, чи дає Brain список замовлень, а вкладку «Замовлення» могли ще не відкривати.
+        if (!vm.orders.feed.loaded && !vm.orders.feed.loading && !vm.ordersDenied) vm.loadOrders(vm.orders, true)
+    }
     val dirs = vm.dirs
     var currency by remember { mutableStateOf(vm.store.get("currency") ?: "UAH") }
     var target by remember(dirs) { mutableStateOf(dirs?.targets?.firstOrNull { it.id == vm.store.get("target") }) }
@@ -253,7 +261,7 @@ fun CheckoutScreen(vm: MainViewModel) {
             verticalArrangement = Arrangement.spacedBy(12.dp)) {
             if (dirs == null) {
                 val error = vm.dirsError
-                if (error != null) Notice("Не вдалося завантажити способи доставки", error, "Повторити", vm::loadDirs) else Loading()
+                if (error != null) Notice("Не вдалося завантажити способи доставки", error, "Повторити", Lucide.TriangleAlert, vm::loadDirs) else Loading()
             } else {
                 Muted("Валюта замовлення")
                 SingleChoiceSegmentedButtonRow(Modifier.fillMaxWidth()) {
@@ -267,7 +275,8 @@ fun CheckoutScreen(vm: MainViewModel) {
                     listOf<Address?>(null) + addresses, { it?.name ?: "Не вказувати" }, { it?.address.orEmpty() }) { picked = it }
                 if (dirs.contacts.isNotEmpty()) Picker("Контактна особа", contact?.name ?: "Не вказано",
                     listOf<Contact?>(null) + dirs.contacts, { it?.name ?: "Не вказувати" }, { it?.position.orEmpty() }) { contact = it }
-                OutlinedTextField(comment, { comment = it }, Modifier.fillMaxWidth(), label = { Text("Коментар") }, minLines = 2)
+                OutlinedTextField(comment, { comment = it }, Modifier.fillMaxWidth(), label = { Text("Коментар") }, minLines = 2,
+                    shape = MaterialTheme.shapes.medium, colors = fieldColors())
                 Muted(if (vm.fromSite) ACTIONS_ON_SITE else if (vm.ordersDenied) ORDERS_ON_SITE else "Забронювати або відвантажити замовлення можна на наступному екрані.")
             }
         }

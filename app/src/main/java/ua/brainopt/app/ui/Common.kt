@@ -5,59 +5,93 @@ package ua.brainopt.app.ui
 import androidx.compose.foundation.*
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.*
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.*
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.outlined.ArrowBack
-import androidx.compose.material.icons.outlined.*
 import androidx.compose.material3.*
+import androidx.compose.material3.pulltorefresh.PullToRefreshBox
 import androidx.compose.runtime.*
 import androidx.compose.ui.*
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
+import androidx.compose.ui.text.*
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.*
-import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.*
+import com.composables.icons.lucide.*
 import ua.brainopt.app.*
 import java.time.Instant
 import java.time.LocalDate
+import java.time.ZoneId
 import java.time.ZoneOffset
-
-private val Light = lightColorScheme(
-    primary = Color(0xFF17594A), onPrimary = Color.White,
-    primaryContainer = Color(0xFFCFE9DE), onPrimaryContainer = Color(0xFF06251D),
-    secondary = Color(0xFF4A635A), secondaryContainer = Color(0xFFDCEAE3), onSecondaryContainer = Color(0xFF142A22),
-    tertiary = Color(0xFF8A5A00), tertiaryContainer = Color(0xFFFFE2B0), onTertiaryContainer = Color(0xFF2E1D00),
-    background = Color(0xFFF4F7F5), surface = Color(0xFFF4F7F5), surfaceContainerLow = Color.White,
-    surfaceContainer = Color(0xFFEBF0ED),
-    surfaceContainerHigh = Color(0xFFF7FAF8), surfaceContainerHighest = Color(0xFFDFE7E3), outline = Color(0xFF8A9791), surfaceVariant = Color(0xFFE1E8E4), onSurfaceVariant = Color(0xFF4B5751),
-    outlineVariant = Color(0xFFD3DCD7),
-)
-private val Dark = darkColorScheme(
-    primary = Color(0xFF8FD3BC), onPrimary = Color(0xFF00382B),
-    primaryContainer = Color(0xFF1D4F41), onPrimaryContainer = Color(0xFFCFE9DE),
-    secondary = Color(0xFFB3CCC1), secondaryContainer = Color(0xFF344C43), onSecondaryContainer = Color(0xFFDCEAE3),
-    tertiary = Color(0xFFF4BE63), tertiaryContainer = Color(0xFF5C3F0A), onTertiaryContainer = Color(0xFFFFE2B0),
-    background = Color(0xFF101512), surface = Color(0xFF101512), surfaceContainerLow = Color(0xFF1A211D),
-    surfaceContainer = Color(0xFF1E2622),
-    surfaceContainerHigh = Color(0xFF222B27), surfaceContainerHighest = Color(0xFF2E3934), outline = Color(0xFF7F8C86),
-    surfaceVariant = Color(0xFF33403A), onSurfaceVariant = Color(0xFFB9C6C0), outlineVariant = Color(0xFF33403A),
-)
+import java.time.format.DateTimeFormatter
 
 @Composable
-fun AppTheme(content: @Composable () -> Unit) =
-    MaterialTheme(if (isSystemInDarkTheme()) Dark else Light, content = content)
+fun Panel(modifier: Modifier = Modifier, onClick: (() -> Unit)? = null, content: @Composable ColumnScope.() -> Unit) =
+    Group(modifier, onClick) { Column(Modifier.padding(16.dp), content = content) }
 
+/** Панель без внутрішніх відступів: для рядків, які натискаються на всю ширину. */
 @Composable
-fun Panel(modifier: Modifier = Modifier, onClick: (() -> Unit)? = null, content: @Composable ColumnScope.() -> Unit) {
-    val shape = RoundedCornerShape(14.dp)
+fun Group(modifier: Modifier = Modifier, onClick: (() -> Unit)? = null, content: @Composable () -> Unit) {
+    val shape = MaterialTheme.shapes.large
     Surface(
         modifier.fillMaxWidth().clip(shape).then(if (onClick != null) Modifier.clickable(onClick = onClick) else Modifier),
         shape = shape, color = MaterialTheme.colorScheme.surfaceContainerLow,
-        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
-    ) { Column(Modifier.padding(14.dp), content = content) }
+        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant), content = content,
+    )
+}
+
+/** Іконка на підкладці того самого кольору. */
+@Composable
+fun IconTile(icon: ImageVector, tint: Color = MaterialTheme.colorScheme.primary, size: Dp = 40.dp) =
+    Box(Modifier.size(size).clip(RoundedCornerShape(size * 0.32f)).background(tint.copy(alpha = 0.13f)), Alignment.Center) {
+        Icon(icon, null, Modifier.size(size * 0.5f), tint = tint)
+    }
+
+/** Стрілка в кінці рядка, який щось відкриває. */
+@Composable
+fun Chevron() = Icon(Lucide.ChevronRight, null, Modifier.size(20.dp), tint = MaterialTheme.colorScheme.outline)
+
+/** Рядок-посилання з іконкою. Кілька таких рядків складають у Group і розділяють Hairline. */
+@Composable
+fun LinkRow(icon: ImageVector, title: String, subtitle: String = "", tint: Color = MaterialTheme.colorScheme.primary, onClick: () -> Unit) =
+    Row(Modifier.fillMaxWidth().clickable(onClick = onClick).padding(16.dp, 12.dp), Arrangement.spacedBy(14.dp), Alignment.CenterVertically) {
+        IconTile(icon, tint, 36.dp)
+        Column(Modifier.weight(1f)) {
+            Text(title)
+            if (subtitle.isNotBlank()) Muted(subtitle)
+        }
+        Chevron()
+    }
+
+@Composable
+fun Hairline(modifier: Modifier = Modifier) = HorizontalDivider(modifier, color = MaterialTheme.colorScheme.outlineVariant)
+
+/** Вміст кнопки з іконкою. */
+@Composable
+fun ActionLabel(icon: ImageVector, text: String) {
+    Icon(icon, null, Modifier.size(18.dp)); Spacer(Modifier.width(8.dp)); Text(text, maxLines = 1, overflow = TextOverflow.Ellipsis)
+}
+
+@Composable
+fun Choice(selected: Boolean, text: String, icon: ImageVector? = null, onClick: () -> Unit) {
+    val c = MaterialTheme.colorScheme
+    FilterChip(selected, onClick, { Text(text) }, shape = CircleShape,
+        leadingIcon = icon?.let { { Icon(it, null, Modifier.size(16.dp)) } },
+        colors = FilterChipDefaults.filterChipColors(containerColor = c.surfaceContainerLow, labelColor = c.onSurfaceVariant, iconColor = c.onSurfaceVariant,
+            selectedContainerColor = c.primaryContainer, selectedLabelColor = c.onPrimaryContainer, selectedLeadingIconColor = c.onPrimaryContainer),
+        border = FilterChipDefaults.filterChipBorder(true, selected, borderColor = c.outlineVariant, selectedBorderColor = c.primary.copy(alpha = 0.35f),
+            selectedBorderWidth = 1.dp))
+}
+
+/** Велика сума: копійки й валюта дрібніші та тьмяніші за цілу частину. */
+fun bigMoney(text: String): AnnotatedString = buildAnnotatedString {
+    val cents = text.lastIndexOf(',').let { if (it < 0) text.length else it }
+    append(text.substring(0, cents))
+    withStyle(SpanStyle(fontSize = 0.62.em, color = Color.White.copy(alpha = 0.62f))) { append(text.substring(cents)) }
 }
 
 @Composable
@@ -87,15 +121,16 @@ fun Tag(text: String, warm: Boolean = false, strong: Boolean = false) {
         strong -> c.primaryContainer to c.onPrimaryContainer
         else -> c.surfaceVariant to c.onSurfaceVariant
     }
-    Text(text, Modifier.clip(RoundedCornerShape(6.dp)).background(bg).padding(horizontal = 8.dp, vertical = 3.dp),
+    Text(text, Modifier.clip(CircleShape).background(bg).padding(horizontal = 10.dp, vertical = 4.dp),
         color = fg, style = MaterialTheme.typography.labelMedium)
 }
 
 @Composable
-fun Notice(title: String, text: String = "", action: String? = null, onAction: () -> Unit = {}) {
+fun Notice(title: String, text: String = "", action: String? = null, icon: ImageVector = Lucide.Info, onAction: () -> Unit = {}) {
     Column(Modifier.fillMaxWidth().padding(horizontal = 32.dp, vertical = 48.dp),
         horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(8.dp)) {
-        Text(title, style = MaterialTheme.typography.titleMedium, textAlign = TextAlign.Center)
+        IconTile(icon, MaterialTheme.colorScheme.secondary, 56.dp); Spacer(Modifier.height(4.dp))
+        Text(title, style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold, textAlign = TextAlign.Center)
         if (text.isNotBlank()) Text(text, style = MaterialTheme.typography.bodyMedium, textAlign = TextAlign.Center,
             color = MaterialTheme.colorScheme.onSurfaceVariant)
         if (action != null) FilledTonalButton(onAction, Modifier.padding(top = 8.dp)) { Text(action) }
@@ -105,19 +140,29 @@ fun Notice(title: String, text: String = "", action: String? = null, onAction: (
 @Composable
 fun Loading() = Box(Modifier.fillMaxWidth().padding(40.dp), Alignment.Center) { CircularProgressIndicator() }
 
+/** Потягнути, щоб оновити. Значок ховається лише після зміни стану, тож pulled потрібен і тоді, коли завантаження не почалося. */
+@Composable
+fun Refreshable(loading: Boolean, visible: Boolean, onRefresh: () -> Unit, modifier: Modifier = Modifier, content: @Composable BoxScope.() -> Unit) {
+    var pulled by remember { mutableStateOf(false) }
+    LaunchedEffect(pulled, loading) { if (!loading) pulled = false }
+    PullToRefreshBox(pulled || loading && visible, { pulled = true; onRefresh() }, modifier, content = content)
+}
+
 /** Кінець списку: завантаження наступної сторінки, помилка або порожній стан. */
 fun <T> LazyListScope.feedTail(feed: Feed<T>, empty: String, hint: String, loadMore: () -> Unit, retry: () -> Unit) {
     // Без ключа: інакше список тримається за цей елемент і після завантаження опиняється внизу.
     item {
         when {
-            feed.error != null -> Notice("Не вдалося завантажити", feed.error!!, "Повторити",
+            feed.error != null -> Notice("Не вдалося завантажити", feed.error!!, "Повторити", Lucide.TriangleAlert,
                 if (feed.items.isEmpty()) retry else loadMore)
             feed.loading -> Loading()
-            feed.loaded && feed.items.isEmpty() -> Notice(empty, hint)
+            feed.loaded && feed.items.isEmpty() -> Notice(empty, hint, icon = Lucide.SearchX)
             feed.hasMore -> LaunchedEffect(feed.items.size) { loadMore() }
         }
     }
 }
+
+fun stamp(time: Long): String = Instant.ofEpochMilli(time).atZone(ZoneId.systemDefault()).format(DateTimeFormatter.ofPattern("dd.MM HH:mm"))
 
 private fun LocalDate.millis() = atStartOfDay(ZoneOffset.UTC).toInstant().toEpochMilli()
 private fun Long.date(): LocalDate = Instant.ofEpochMilli(this).atZone(ZoneOffset.UTC).toLocalDate()
@@ -129,11 +174,10 @@ fun PeriodChips(period: Period, presets: List<Long>, maxDays: Long? = null, onCh
     Row(Modifier.horizontalScroll(rememberScrollState()).padding(horizontal = 16.dp),
         horizontalArrangement = Arrangement.spacedBy(8.dp)) {
         presets.forEach { d ->
-            FilterChip(d == preset, { onChange(Period.last(d)) }, { Text(if (d == 1L) "Сьогодні" else "$d днів") })
+            Choice(d == preset, if (d == 1L) "Сьогодні" else "$d днів") { onChange(Period.last(d)) }
         }
-        FilterChip(preset == null, { picking = true },
-            { Text(if (preset == null) "${period.from.format(apiDate)} – ${period.to.format(apiDate)}" else "Свій період") },
-            leadingIcon = { Icon(Icons.Outlined.DateRange, null, Modifier.size(18.dp)) })
+        Choice(preset == null, if (preset == null) "${period.from.format(apiDate)} – ${period.to.format(apiDate)}" else "Свій період",
+            Lucide.CalendarRange) { picking = true }
     }
     if (picking) {
         val state = rememberDateRangePickerState(period.from.millis(), period.to.millis())
@@ -174,13 +218,20 @@ fun Confirm(title: String, text: String, action: String, onDismiss: () -> Unit, 
 )
 
 @Composable
+fun fieldColors() = MaterialTheme.colorScheme.let { c ->
+    OutlinedTextFieldDefaults.colors(focusedContainerColor = c.surfaceContainerLow, unfocusedContainerColor = c.surfaceContainerLow,
+        unfocusedBorderColor = c.outlineVariant, focusedBorderColor = c.primary.copy(alpha = 0.7f),
+        unfocusedLeadingIconColor = c.onSurfaceVariant, unfocusedPlaceholderColor = c.onSurfaceVariant)
+}
+
+@Composable
 fun SearchField(value: String, hint: String, onChange: (String) -> Unit, onSearch: () -> Unit, onClear: () -> Unit) {
     val keyboard = LocalSoftwareKeyboardController.current
     OutlinedTextField(
         value, onChange, Modifier.fillMaxWidth().padding(horizontal = 16.dp), singleLine = true,
-        placeholder = { Text(hint, maxLines = 1, overflow = TextOverflow.Ellipsis) }, shape = RoundedCornerShape(12.dp),
-        leadingIcon = { Icon(Icons.Outlined.Search, null) },
-        trailingIcon = { if (value.isNotEmpty()) IconButton(onClear) { Icon(Icons.Outlined.Close, "Очистити") } },
+        placeholder = { Text(hint, maxLines = 1, overflow = TextOverflow.Ellipsis) }, shape = MaterialTheme.shapes.medium, colors = fieldColors(),
+        leadingIcon = { Icon(Lucide.Search, null, Modifier.size(20.dp)) },
+        trailingIcon = { if (value.isNotEmpty()) IconButton(onClear) { Icon(Lucide.X, "Очистити", Modifier.size(20.dp)) } },
         keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
         keyboardActions = KeyboardActions(onSearch = { keyboard?.hide(); onSearch() }),
     )
@@ -188,19 +239,25 @@ fun SearchField(value: String, hint: String, onChange: (String) -> Unit, onSearc
 
 /** Екран другого рівня з кнопкою «Назад». */
 @Composable
-fun SubScreen(title: String, onBack: () -> Unit, bottom: @Composable () -> Unit = {}, content: @Composable (PaddingValues) -> Unit) =
+fun SubScreen(
+    title: String, onBack: () -> Unit, bottom: @Composable () -> Unit = {}, actions: @Composable RowScope.() -> Unit = {},
+    content: @Composable (PaddingValues) -> Unit,
+) =
     Scaffold(
         topBar = {
             TopAppBar({ Text(title, maxLines = 1, overflow = TextOverflow.Ellipsis) }, navigationIcon = {
-                IconButton(onBack) { Icon(Icons.AutoMirrored.Outlined.ArrowBack, "Назад") }
-            })
+                IconButton(onBack) { Icon(Lucide.ArrowLeft, "Назад") }
+            }, actions = actions)
         }, bottomBar = bottom, content = content,
     )
 
 @Composable
-fun BottomActions(content: @Composable RowScope.() -> Unit) = Surface(shadowElevation = 8.dp) {
-    Row(Modifier.fillMaxWidth().navigationBarsPadding().imePadding().padding(16.dp, 12.dp),
-        horizontalArrangement = Arrangement.spacedBy(10.dp), verticalAlignment = Alignment.CenterVertically, content = content)
+fun BottomActions(content: @Composable RowScope.() -> Unit) = Surface(color = MaterialTheme.colorScheme.surfaceContainerLow) {
+    Column {
+        Hairline()
+        Row(Modifier.fillMaxWidth().navigationBarsPadding().imePadding().padding(16.dp, 12.dp),
+            horizontalArrangement = Arrangement.spacedBy(10.dp), verticalAlignment = Alignment.CenterVertically, content = content)
+    }
 }
 
 @Composable

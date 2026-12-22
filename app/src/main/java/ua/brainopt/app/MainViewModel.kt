@@ -15,6 +15,8 @@ import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import java.io.File
 import java.time.LocalDate
@@ -23,15 +25,17 @@ import java.time.format.DateTimeFormatter
 val apiDate: DateTimeFormatter = DateTimeFormatter.ofPattern("dd.MM.yyyy")
 
 enum class Tab(val title: String) {
-    Orders("Замовлення"), Shipments("Відвантаження"), Catalog("Каталог"), Cart("Кошик"), Reports("Звіти")
+    Home("Головна"), Orders("Замовлення"), Shipments("Відвантаження"), Catalog("Каталог"), Reports("Звіти")
 }
 
 sealed interface Screen {
     data class OrderDetail(val id: String) : Screen
     data class ReportOrderDetail(val number: String) : Screen
     data class ProductDetail(val id: String) : Screen
-    data class Report(val type: ReportType) : Screen
+    /** filter: які документи картки клієнта показати одразу. */
+    data class Report(val type: ReportType, val filter: CardFilter = CardFilter.All) : Screen
     data class Site(val journal: Boolean) : Screen
+    data object Cart : Screen
     data object Checkout : Screen
     data object Account : Screen
 }
@@ -76,6 +80,24 @@ class LogisticsState {
     fun reset() { job?.cancel(); orders = null; loading = false; error = null; unreadable = false; loadedAt = 0; shown = null }
 }
 
+/** Картка клієнта на головному екрані: завжди за останні 30 днів, хоч який період обрано в самому звіті. */
+class HomeState {
+    var card by mutableStateOf<CustomerCard?>(null)
+    var shown by mutableStateOf<Period?>(null)
+    var loadedAt by mutableStateOf(0L)
+    var fromSite by mutableStateOf(false)
+    var loading by mutableStateOf(false)
+    var error by mutableStateOf<String?>(null)
+    /** Свіжу картку можна взяти лише із сайту, а на сайт треба ввійти. */
+    var needSite by mutableStateOf(false)
+    /** Звіт отримано, але розібрати його не вдалося. */
+    var unreadable by mutableStateOf(false)
+    var job: Job? = null
+    fun reset() {
+        job?.cancel(); card = null; shown = null; loadedAt = 0; fromSite = false; loading = false; error = null; needSite = false; unreadable = false
+    }
+}
+
 class ReportState(days: Long = 14) {
     var period by mutableStateOf(Period.last(days))
     /** Показаний звіт узято із сайту Brain, бо через API Brain його не дає. */
@@ -99,7 +121,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     private val api = BrainApi(BuildConfig.API_URL) { store.credentials() }
 
     var login by mutableStateOf(store.credentials()?.login); private set
-    var tab by mutableStateOf(Tab.Orders)
+    var tab by mutableStateOf(Tab.Home)
     val stack = mutableStateListOf<Screen>()
     var message by mutableStateOf<String?>(null)
     /** Триває дія, яку не можна запускати двічі. */
@@ -110,6 +132,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     /** Brain відповів помилкою 34 на список замовлень: показуємо замовлення зі звіту, лише для перегляду. */
     var ordersDenied by mutableStateOf(false); private set
     val logistics = LogisticsState()
+    val home = HomeState()
     private val site = SiteReader(app)
     /** Користувач увійшов на сайт, тож за помилки 34 замовлення читаємо звідти. */
     var siteOn by mutableStateOf(store.get("site") != null); private set
@@ -159,7 +182,9 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     init {
         checkUpdates(manual = false)
         // Версії до 1.3 не вміли прочитати відповідь Brain і зберігали замість звіту порожній файл.
-        store.reportsDir.listFiles()?.forEach { if (it.length() == 0L) it.delete() }
+        // Головний екран щодня зберігає картку клієнта, тому старі звіти прибираємо.
+        val old = System.currentTimeMillis() - 60 * 86_400_000L
+        store.reportsDir.listFiles()?.forEach { if (it.length() == 0L || it.lastModified() < old) it.delete() }
     }
 
     private suspend fun <T> attempt(onError: (String) -> Unit, block: suspend () -> T): T? = try {
@@ -184,6 +209,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
 
     fun open(s: Screen) { stack.add(s) }
     fun back() { stack.removeLastOrNull() }
+    fun show(t: Tab) { stack.clear(); tab = t }
 
     // Вхід
 
@@ -214,10 +240,10 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         store.wipe()
         site.stop(); Site.signOut(); siteOn = false
         login = null; loginError = reason
-        stack.clear(); tab = Tab.Orders
+        show(Tab.Home); home.reset()
         listOf(orders, shipments).forEach { it.feed.reset(); it.query = "" }
         logistics.reset(); ordersDenied = false
-        products.reset(); known.clear(); names.clear(); details.clear(); reports.clear(); deniedReports.clear(); path.clear()
+        products.reset(); known.clear(); names.clear(); details.clear(); reports.clear(); deniedReports.clear(); downloads.clear(); path.clear()
         cart.clear(); cartLoaded = false; categories = emptyList(); dirs = null; currencies = emptyList()
         search = ""; shownSearch = ""; cardForeign.clear()
     }
@@ -367,12 +393,18 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         if (ordersDenied && !siteOn && !isFresh(logistics.loadedAt)) loadLogistics(orders.period, true)
     }
 
-    /** since: коли замовлення створено, якщо це відомо з іншого джерела. */
+    /** since: коли замовлення створено, якщо це відомо з іншого джерела. Замовлення можуть відкрити й до того, як завантажено список. */
     private suspend fun refreshOrder(id: String, since: LocalDate? = null) {
         val added = known[id]?.added?.take(10)?.let { runCatching { LocalDate.parse(it) }.getOrNull() }
         val from = added ?: since?.minusDays(1) ?: LocalDate.now().minusDays(90)
-        val page = if (fromSite) siteOrders(null, Period(from, LocalDate.now()), 0, id)
-            else api.orders(null, from.format(apiDate), LocalDate.now().format(apiDate), PAGE, 0, id)
+        val page = if (fromSite) siteOrders(null, Period(from, LocalDate.now()), 0, id) else try {
+            api.orders(null, from.format(apiDate), LocalDate.now().format(apiDate), PAGE, 0, id)
+        } catch (e: ApiException) {
+            if (e.code != NO_RIGHTS) throw e
+            ordersDenied = true
+            if (!siteOn) throw e
+            siteOrders(null, Period(from, LocalDate.now()), 0, id)
+        }
         page?.list?.firstOrNull { it.id == id }?.let { known[id] = it }
     }
 
@@ -381,14 +413,15 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         val id = number.substringAfterLast('-')
         if (id.isEmpty() || !id.all(Char::isDigit)) return
         if (known[id] != null) { open(Screen.OrderDetail(id)); return }
-        if (ordersDenied && !siteOn) { message = "Щоб відкрити замовлення, увійдіть на сайт Brain: «Обліковий запис» → «Увійти на сайт»."; return }
+        if (ordersDenied && !siteOn) { message = ORDER_ON_SITE; return }
         action {
-            val viaSite = fromSite
-            refreshOrder(id, runCatching { LocalDate.parse(created.take(10), apiDate) }.getOrNull())
+            val hadSite = siteOn
+            try { refreshOrder(id, runCatching { LocalDate.parse(created.take(10), apiDate) }.getOrNull()) }
+            catch (e: ApiException) { if (e.code == NO_RIGHTS && !siteOn) { message = ORDER_ON_SITE; return@action } else throw e }
             when {
                 known[id] != null -> open(Screen.OrderDetail(id))
                 // Сеанс на сайті скінчився, і про це вже сказано: не підміняємо те повідомлення.
-                viaSite && !siteOn -> Unit
+                hadSite && !siteOn -> Unit
                 else -> message = "$number не знайдено в журналі замовлень"
             }
         }
@@ -554,7 +587,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         store.put("currency", currency); store.put("target", target.id)
         store.put("address", address?.id); store.put("contact", contact?.id)
         message = if (id.isNotBlank()) "Створено замовлення $id" else "Замовлення створено"
-        back(); tab = Tab.Orders
+        show(Tab.Orders)
         orders.kind = null; orders.pending = null; orders.query = ""; orders.period = Period.last(30)
         attempt({}) { refreshCart() }
         if (id.isNotBlank()) {
@@ -573,22 +606,92 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     private fun file(type: ReportType, p: Period, ext: String) =
         File(store.reportsDir, "${type.api}_${p.from.format(apiDate)}-${p.to.format(apiDate)}.$ext")
 
-    fun report(type: ReportType) = reports.getOrPut(type) { ReportState(if (type.card) 30 else 14) }
+    fun report(type: ReportType) = reports.getOrPut(type) { ReportState(if (type.card) HOME_DAYS else 14) }
 
-    /** Зберігає звіт, навіть якщо він уже не потрібен екрану: Brain цей запит порахував. Після виходу з облікового запису не зберігає. */
+    private val downloads = HashMap<ReportType, Mutex>()
+
+    /** Збережений звіт і чи взято його із сайту. */
+    private suspend fun saved(type: ReportType, p: Period): Pair<String, Boolean> = withContext(Dispatchers.IO) {
+        file(type, p, "html").readText() to file(type, p, "site").exists()
+    }
+
+    /**
+     * Зберігає звіт, навіть якщо він уже не потрібен екрану: Brain цей запит порахував. Після виходу з облікового запису не зберігає.
+     * Той самий звіт можуть одночасно просити головний екран і екран звіту, тож другий чекає й бере завантажене першим.
+     */
     private suspend fun downloadReport(type: ReportType, p: Period): Pair<String, Boolean> {
         val user = login
+        val asked = System.currentTimeMillis() / 1000 * 1000 // час файлу буває з точністю до секунди
+        val lock = downloads.getOrPut(type) { Mutex() }
+        val waited = lock.isLocked
         try {
             return withContext(NonCancellable) {
-                fetchReport(type, p).also { (html, viaSite) ->
-                    if (login == user) withContext(Dispatchers.IO) {
-                        file(type, p, "html").writeText(html)
-                        // Позначка, що звіт узято із сайту: після перезапуску збережений звіт так і підписано.
-                        file(type, p, "site").let { if (viaSite) it.writeText("site") else it.delete() }
+                lock.withLock {
+                    if (login != user) throw CancellationException("Користувач вийшов, поки звіт чекав своєї черги")
+                    if (waited && file(type, p, "html").lastModified() >= asked) return@withLock saved(type, p)
+                    fetchReport(type, p).also { (html, viaSite) ->
+                        if (login == user) withContext(Dispatchers.IO) {
+                            // Позначка, що звіт узято із сайту: після перезапуску збережений звіт так і підписано.
+                            file(type, p, "site").let { if (viaSite) it.writeText("site") else it.delete() }
+                            file(type, p, "html").writeText(html)
+                        }
                     }
                 }
             }
         } finally { currentCoroutineContext().ensureActive() }
+    }
+
+    /** Картка для головного екрана: спершу збережена, потім свіжа. Без refresh не турбує Brain частіше ніж раз на 15 хвилин. */
+    fun loadHome(refresh: Boolean) {
+        val h = home
+        if (h.loading) return
+        val p = Period.last(HOME_DAYS)
+        // Обмеження в 5 хвилин має лише API, сайт його не ставить.
+        if (refresh && h.shown == p && !h.fromSite && isFresh(h.loadedAt)) {
+            message = "Дані щойно оновлено. Brain віддає цей звіт раз на 5 хвилин."
+            return
+        }
+        h.loading = true; h.error = null
+        h.job = viewModelScope.launch {
+            suspend fun show(period: Period) {
+                val (html, viaSite) = saved(ReportType.ClientCard, period)
+                val card = withContext(Dispatchers.Default) { runCatching { ClientCardReport.parse(html, period.to) }.getOrNull() }
+                h.unreadable = card == null; h.needSite = false
+                h.card = card; h.shown = period; h.fromSite = viaSite
+                h.loadedAt = file(ReportType.ClientCard, period, "html").lastModified()
+                card?.foreign?.let { knowCardCurrency(ReportType.ClientCard, it) }
+            }
+            // Свіжіший файл міг з'явитися і з екрана звіту.
+            withContext(Dispatchers.IO) { savedHome() }?.let { (period, time) -> if (time > h.loadedAt) runCatching { show(period) } }
+            // needSite: користувач щойно ввійшов саме заради свіжої картки, хоч наявна й не стара.
+            if (refresh || h.needSite || h.shown != p || System.currentTimeMillis() - h.loadedAt > HOME_STALE) attempt({ h.error = it }) {
+                try { downloadReport(ReportType.ClientCard, p) }
+                catch (e: CancellationException) { throw e }
+                catch (e: Exception) {
+                    h.needSite = e is SiteLoginException
+                    // Ліміт звіту вже витрачено на інший період: наявна картка годиться, а помилка тут лише лякала б.
+                    if (h.needSite || !refresh && h.card != null && e is ApiException && e.code == TOO_OFTEN) return@attempt
+                    throw e
+                }
+                show(p)
+            }
+            h.loading = false
+        }
+    }
+
+    /** Остання збережена картка за 30 днів і коли її отримано. */
+    private fun savedHome(): Pair<Period, Long>? = store.reportsDir.listFiles().orEmpty().mapNotNull { f ->
+        val m = HOME_FILE.matchEntire(f.name) ?: return@mapNotNull null
+        val p = runCatching { Period(LocalDate.parse(m.groupValues[1], apiDate), LocalDate.parse(m.groupValues[2], apiDate)) }.getOrNull()
+        // Період із майбутнім кінцем могли вибрати в самому звіті: він довго здавався б найновішим.
+        p?.takeIf { it.days == HOME_DAYS && !it.to.isAfter(LocalDate.now()) }?.let { it to f.lastModified() }
+    }.maxWithOrNull(compareBy({ it.first.to }, { it.second }))
+
+    /** Відкриває картку клієнта з головного екрана без нового запиту. Якщо там ще вчорашня, «Оновити» візьме вже сьогоднішню. */
+    fun openCard(filter: CardFilter = CardFilter.All) {
+        val r = report(ReportType.ClientCard)
+        home.shown?.takeIf { !r.loading }?.let { r.period = it; openSaved(ReportType.ClientCard); r.period = Period.last(HOME_DAYS) }
+        open(Screen.Report(ReportType.ClientCard, filter))
     }
 
     /**
@@ -627,7 +730,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         viewModelScope.launch {
             val f = file(type, p, "html")
             attempt({ s.error = it }) {
-                val cached = withContext(Dispatchers.IO) { if (!force && f.exists()) f.readText() to file(type, p, "site").exists() else null }
+                val cached = if (!force && f.exists()) saved(type, p) else null
                 val (html, viaSite) = cached ?: try { downloadReport(type, p) } catch (e: SiteLoginException) { s.needSite = true; throw e }
                 s.html = html; s.loadedAt = f.lastModified(); s.shown = p; s.fromSite = viaSite
             }
@@ -704,6 +807,11 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     private companion object {
         const val PAGE = 50
         const val NO_RIGHTS = 34
+        const val TOO_OFTEN = 54
+        const val HOME_DAYS = 30L
+        const val HOME_STALE = 15 * 60_000L
+        val HOME_FILE = Regex("""client_card_(\d{2}\.\d{2}\.\d{4})-(\d{2}\.\d{2}\.\d{4})\.html""")
+        const val ORDER_ON_SITE = "Щоб відкрити замовлення, увійдіть на сайт Brain: «Обліковий запис» → «Увійти на сайт»."
         const val EXCEL_ON_SITE = "Файл Excel цього звіту Brain через API не дає. Його можна завантажити на сайті Brain: розділ «Звіти», значок Excel біля звіту."
         const val ROOT_CATEGORY = "1" // батько всіх категорій верхнього рівня
         val CODE = Regex("(?i)[A-Z]{1,2}\\d{6,8}")

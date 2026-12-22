@@ -1,4 +1,4 @@
-@file:OptIn(ExperimentalMaterial3Api::class)
+@file:OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
 
 package ua.brainopt.app.ui
 
@@ -6,68 +6,71 @@ import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.*
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.horizontalScroll
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.outlined.KeyboardArrowRight
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
-import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.saveable.listSaver
 import androidx.compose.ui.*
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import com.composables.icons.lucide.*
 import ua.brainopt.app.*
 import java.math.BigDecimal
 
-private enum class CardFilter(val title: String, val kinds: Set<CardKind>) {
-    All("Усі", CardKind.entries.toSet()),
-    Sales("Накладні", setOf(CardKind.Sale)),
-    Payments("Оплати", setOf(CardKind.Payment)),
-    Commission("Комісія", setOf(CardKind.Commission, CardKind.Services)),
-    Other("Інше", setOf(CardKind.Other)),
+/** index: місце документа у звіті, воно не змінюється від фільтра. */
+class CardRow(val index: Int, val contract: String, val doc: CardDoc)
+
+/** За датою, щоб документи кількох договорів ішли разом; у межах дня як у звіті. Найновіші перші. */
+fun newestFirst(card: CustomerCard): List<CardRow> = card.contracts.flatMap { c -> c.docs.map { c.name to it } }
+    .mapIndexed { i, (contract, d) -> CardRow(i, contract, d) }.sortedWith(compareBy({ it.doc.date }, { it.index })).asReversed()
+
+/** Вибір на екрані картки. Живе довше за саму картку: під час оновлення звіту її на екрані немає. */
+class CardChoice(filter: CardFilter) {
+    var filter by mutableStateOf(filter)
+    /** З головного екрана відкрили накладні чи оплати: показуємо одразу їх, а не сальдо, яке там щойно бачили. */
+    var jump = filter != CardFilter.All
+    companion object {
+        val Saver = listSaver<CardChoice, Any>({ listOf(it.filter.name, it.jump) }, { (f, j) -> CardChoice(CardFilter.valueOf(f as String)).apply { jump = j as Boolean } })
+    }
 }
 
 /** Картка клієнта: сальдо й підсумки за період, нижче документи від найновішого. */
 @Composable
-fun CustomerCardView(vm: MainViewModel, type: ReportType, card: CustomerCard, modifier: Modifier = Modifier) {
-    var filter by rememberSaveable { mutableStateOf(CardFilter.All) }
+fun CustomerCardView(vm: MainViewModel, type: ReportType, card: CustomerCard, period: Period, choice: CardChoice, modifier: Modifier = Modifier) {
+    var filter by choice::filter
     val open = remember(card) { mutableStateMapOf<Int, Boolean>() }
     val many = card.contracts.size > 1
     LaunchedEffect(card) { card.foreign?.let { vm.knowCardCurrency(type, it) } }
     val foreign = card.foreign ?: vm.cardForeign(type)
-    // За датою, щоб документи кількох договорів ішли разом; у межах дня — як у звіті.
-    val all = remember(card) {
-        card.contracts.flatMap { c -> c.docs.map { c.name to it } }.withIndex().sortedWith(compareBy({ it.value.second.date }, { it.index }))
-    }
-    val counts = remember(card) { CardFilter.entries.associateWith { f -> all.count { it.value.second.kind in f.kinds } } }
-    val shown = all.filter { it.value.second.kind in filter.kinds }.asReversed()
-    LazyColumn(modifier, contentPadding = PaddingValues(16.dp, 4.dp, 16.dp, 24.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-        if (card.contracts.isEmpty()) item { Notice("За цей період документів немає") }
-        card.contracts.forEachIndexed { i, c -> item(key = "sum$i") { Summary(c, foreign) } }
+    val all = remember(card) { newestFirst(card) }
+    val counts = remember(card) { CardFilter.entries.associateWith { f -> all.count { it.doc.kind in f.kinds } } }
+    val shown = all.filter { it.doc.kind in filter.kinds }
+    val list = rememberLazyListState()
+    LaunchedEffect(Unit) { if (choice.jump && all.isNotEmpty()) { choice.jump = false; list.scrollToItem(card.contracts.size) } }
+    LazyColumn(modifier, list, PaddingValues(16.dp, 4.dp, 16.dp, 24.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+        if (card.contracts.isEmpty()) item { Notice("За цей період документів немає", icon = Lucide.Inbox) }
+        card.contracts.forEachIndexed { i, c ->
+            item(key = "sum$i") {
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) { BalanceHero(c, period, foreign); if (c.docs.isNotEmpty()) Summary(c, foreign) }
+            }
+        }
         if (all.isNotEmpty()) item(key = "filters") {
-            Row(Modifier.horizontalScroll(rememberScrollState()).padding(top = 4.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                CardFilter.entries.filter { it == CardFilter.All || counts[it]!! > 0 }.forEach { f ->
-                    FilterChip(filter == f, { filter = f }, { Text("${f.title} ${counts[f]}") })
+            Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                CardFilter.entries.filter { it == CardFilter.All || it == filter || counts[it]!! > 0 }.forEach { f ->
+                    Choice(filter == f, "${f.title} ${counts[f]}", f.icon) { filter = f }
                 }
             }
         }
-        items(shown, key = { it.index }) { (i, pair) ->
-            val (contract, d) = pair
-            DocRow(vm, d, if (many) contract else "", foreign, open[i] == true) { open[i] = open[i] != true }
+        if (all.isNotEmpty() && shown.isEmpty()) item(key = "nothing") { Notice("Таких документів за цей період немає", icon = Lucide.Inbox) }
+        items(shown, key = { it.index }) { r ->
+            DocRow(vm, r.doc, if (many) r.contract else "", foreign, open[r.index] == true) { open[r.index] = open[r.index] != true }
         }
     }
 }
 
 @Composable
 private fun Summary(c: CardContract, foreign: Boolean) = Panel {
-    if (c.name.isNotBlank()) Muted("Договір: ${c.name}")
-    Row(Modifier.fillMaxWidth().padding(top = 4.dp), verticalAlignment = Alignment.CenterVertically) {
-        Text("Сальдо", Modifier.weight(1f), style = MaterialTheme.typography.titleMedium)
-        Text(sum(c.balance, foreign), style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.SemiBold,
-            color = if (c.balance.signum() < 0) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.primary)
-    }
-    Muted(when (c.balance.signum()) { 1 -> "Переплата на вашу користь"; -1 -> "Ваш борг перед Brain"; else -> "Розрахунки закрито" },
-        Modifier.fillMaxWidth().padding(bottom = 6.dp))
-    HorizontalDivider(Modifier.padding(bottom = 4.dp))
     Fact("На початок періоду", sum(c.opening, foreign))
     fun total(kind: CardKind) = c.of(kind).fold(BigDecimal.ZERO) { a, d -> a + d.amount }
     fun count(kind: CardKind) = c.of(kind).size
@@ -79,29 +82,32 @@ private fun Summary(c: CardContract, foreign: Boolean) = Panel {
         val held = payments.fold(BigDecimal.ZERO) { a, d -> a + d.expense }
         if (held.signum() != 0) Fact("Утримано з оплат", signed(held.negate(), foreign))
     }
-    if (count(CardKind.Commission) > 0) Fact("Комісія зарахована (${count(CardKind.Commission)})",
-        signed(total(CardKind.Commission), foreign) + uah(c.of(CardKind.Commission)))
-    if (count(CardKind.Services) > 0) Fact("Фін. послуги (${count(CardKind.Services)})",
-        signed(total(CardKind.Services), foreign) + uah(c.of(CardKind.Services)))
+    fun both(kind: CardKind) = listOf(signed(total(kind), foreign), uah(c.of(kind))).filter { it.isNotEmpty() }.joinToString("\n")
+    if (count(CardKind.Commission) > 0) Fact("Комісія зарахована (${count(CardKind.Commission)})", both(CardKind.Commission))
+    if (count(CardKind.Services) > 0) Fact("Фін. послуги (${count(CardKind.Services)})", both(CardKind.Services))
     if (count(CardKind.Other) > 0) Fact("Інше (${count(CardKind.Other)})", signed(total(CardKind.Other), foreign))
 }
 
 @Composable
-private fun DocRow(vm: MainViewModel, d: CardDoc, contract: String, foreign: Boolean, expanded: Boolean, onToggle: () -> Unit) = Panel(onClick = onToggle) {
+fun DocRow(vm: MainViewModel, d: CardDoc, contract: String, foreign: Boolean, expanded: Boolean, onToggle: () -> Unit) = Panel(onClick = onToggle) {
     Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+        val filter = CardFilter.entries.first { it != CardFilter.All && d.kind in it.kinds }
+        IconTile(if (d.kind == CardKind.Services) Lucide.HandCoins else filter.icon, filter.tint, 36.dp)
         Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-            Text(headline(d), fontWeight = FontWeight.SemiBold, maxLines = 2)
-            Muted(subline(d), maxLines = if (expanded) Int.MAX_VALUE else 2)
-        }
-        Column(horizontalAlignment = Alignment.End) {
-            Text(signed(d.amount, foreign), fontWeight = FontWeight.SemiBold,
-                color = if (d.amount.signum() > 0) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface)
-            Muted("сальдо ${sum(d.balance, foreign)}")
+            Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                Text(headline(d), Modifier.weight(1f), fontWeight = FontWeight.SemiBold, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                Text(signed(d.amount, foreign), fontWeight = FontWeight.SemiBold,
+                    color = if (d.amount.signum() > 0) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface)
+            }
+            FlowRow(Modifier.fillMaxWidth(), Arrangement.SpaceBetween) {
+                Muted(d.date.format(apiDate), Modifier.padding(end = 12.dp)); Muted("сальдо ${sum(d.balance, foreign)}")
+            }
+            subline(d).takeIf { it.isNotEmpty() }?.let { Muted(it, maxLines = if (expanded) Int.MAX_VALUE else 1) }
         }
     }
     if (contract.isNotBlank()) Row(Modifier.padding(top = 6.dp)) { Tag(contract) }
     if (!expanded) return@Panel
-    HorizontalDivider(Modifier.padding(vertical = 8.dp))
+    Hairline(Modifier.padding(vertical = 10.dp))
     d.lines.forEach { l ->
         Row(Modifier.fillMaxWidth().padding(vertical = 3.dp), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
             Column(Modifier.weight(1f)) {
@@ -122,7 +128,7 @@ private fun DocRow(vm: MainViewModel, d: CardDoc, contract: String, foreign: Boo
     if (d.order.isNotBlank()) TextButton({ vm.openCardOrder(d.order, d.orderDate) }, Modifier.fillMaxWidth()) {
         Text(listOf(if (d.kind == CardKind.Payment) "Рахунок ${d.order}" else "Замовлення ${d.order}", d.orderDate.takeIf { it.isNotBlank() }?.let { "від $it" })
             .filterNotNull().joinToString(" "), Modifier.weight(1f))
-        Icon(Icons.AutoMirrored.Outlined.KeyboardArrowRight, null)
+        Chevron()
     }
 }
 
@@ -135,27 +141,26 @@ private fun headline(d: CardDoc) = when (d.kind) {
 }
 
 private fun subline(d: CardDoc): String {
-    val date = d.date.format(apiDate)
     val uah = d.uah?.let { "${sum(it, false, "UAH")} за курсом ${d.rate}" }
     // «Зарахована комісія по замовленнях до 19.09.2026» → «по замовленнях до 19.09.2026».
     val note = d.note.indexOf(" по ").takeIf { it >= 0 && d.kind != CardKind.Other }?.let { d.note.substring(it + 1) } ?: d.note
     val parts = when (d.kind) {
-        CardKind.Sale -> listOf(date, d.warehouse, "${d.lines.size} поз.".takeIf { d.lines.isNotEmpty() })
-        CardKind.Payment -> listOf(date, uah, d.payer)
-        else -> listOf(date, note, uah)
+        CardKind.Sale -> listOf(d.warehouse, "${d.lines.size} поз.".takeIf { d.lines.isNotEmpty() })
+        CardKind.Payment -> listOf(uah, d.payer)
+        else -> listOf(note, uah)
     }
     return parts.filterNot { it.isNullOrBlank() }.joinToString(" · ")
 }
 
 /** Мінус — типографський, як і в сумах зі знаком, щоб стовпець читався однаково. */
-private fun sum(v: BigDecimal, foreign: Boolean, currency: String = if (foreign) "USD" else ""): String =
+fun sum(v: BigDecimal, foreign: Boolean, currency: String = if (foreign) "USD" else ""): String =
     if (v.signum() < 0) "−" + sum(v.negate(), foreign, currency) else money(v, currency).trim()
 
-private fun signed(v: BigDecimal, foreign: Boolean, currency: String = if (foreign) "USD" else "") =
+fun signed(v: BigDecimal, foreign: Boolean, currency: String = if (foreign) "USD" else "") =
     (if (v.signum() > 0) "+" else "") + sum(v, foreign, currency)
 
 /** Сума тих самих документів у гривнях, якщо Brain її вказав. */
-private fun uah(docs: List<CardDoc>): String {
+fun uah(docs: List<CardDoc>): String {
     if (docs.none { it.uah != null }) return ""
-    return "\n" + signed(docs.fold(BigDecimal.ZERO) { a, d -> a + (d.uah ?: BigDecimal.ZERO) }, false, "UAH")
+    return signed(docs.fold(BigDecimal.ZERO) { a, d -> a + (d.uah ?: BigDecimal.ZERO) }, false, "UAH")
 }
