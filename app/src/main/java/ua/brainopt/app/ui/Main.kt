@@ -28,6 +28,7 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.res.colorResource
 import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.*
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.*
@@ -35,6 +36,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.*
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.core.content.FileProvider
+import androidx.lifecycle.compose.LifecycleResumeEffect
 import com.composables.icons.lucide.*
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.filterNotNull
@@ -58,6 +60,12 @@ fun Root(vm: MainViewModel) {
             val next = launch { delay(3_000); snapshotFlow { vm.message }.filterNotNull().first(); shown.cancel() }
             shown.join(); next.cancel()
         }
+    }
+    LifecycleResumeEffect(Unit) { vm.checkUpdatesAgain(); onPauseOrDispose { } }
+    vm.notice?.let {
+        // Дотик повз вікно його не закриває: воно з'являється саме, і попередження можна було б не помітити.
+        AlertDialog({}, { TextButton(vm::noticeRead) { Text("Зрозуміло") } }, icon = { Icon(Lucide.TriangleAlert, null, tint = MaterialTheme.colorScheme.tertiary) },
+            title = { Text("Перевірте замовлення") }, text = { Text(it, Modifier.verticalScroll(rememberScrollState())) })
     }
     Box(Modifier.fillMaxSize().background(MaterialTheme.colorScheme.background)) {
         if (vm.login == null) Surface { LoginScreen(vm) } else {
@@ -129,7 +137,7 @@ private fun Home(vm: MainViewModel) {
     val label = with(LocalDensity.current) { (if (LocalConfiguration.current.screenWidthDp < 350) 9.dp else 10.dp).toSp() }
     Scaffold(
         topBar = {
-            TopAppBar({ Text(if (vm.tab == Tab.Home) "Опт Замовлення" else vm.tab.title, maxLines = 1, overflow = TextOverflow.Ellipsis) }, actions = {
+            TopAppBar({ Text(if (vm.tab == Tab.Home) stringResource(R.string.app_name) else vm.tab.title, maxLines = 1, overflow = TextOverflow.Ellipsis) }, actions = {
                 CartButton(vm)
                 IconButton({ vm.open(Screen.Account) }) {
                     BadgedBox({ if (vm.update != null) Badge(containerColor = c.tertiary) }) { Icon(Lucide.CircleUserRound, "Обліковий запис") }
@@ -175,7 +183,7 @@ private fun LoginScreen(vm: MainViewModel) {
     Column(Modifier.fillMaxSize().systemBarsPadding().imePadding().verticalScroll(rememberScrollState()).padding(24.dp),
         verticalArrangement = Arrangement.spacedBy(14.dp, Alignment.CenterVertically)) {
         Image(painterResource(R.drawable.ic_fg), null, Modifier.size(84.dp).clip(MaterialTheme.shapes.extraLarge).background(colorResource(R.color.icon_bg)))
-        Text("Опт Замовлення", style = MaterialTheme.typography.headlineMedium)
+        Text(stringResource(R.string.app_name), style = MaterialTheme.typography.headlineMedium)
         Muted("Увійдіть з логіном і паролем порталу opt.brain.com.ua. Потрібен обліковий запис зі статусом «Адміністратор».")
         OutlinedTextField(user, { user = it }, Modifier.fillMaxWidth(), label = { Text("Логін або e-mail") }, singleLine = true,
             leadingIcon = { Icon(Lucide.User, null, Modifier.size(20.dp)) }, shape = MaterialTheme.shapes.medium, colors = fieldColors(),
@@ -211,10 +219,11 @@ private fun AccountScreen(vm: MainViewModel) {
                 }
             }
             if (vm.currencies.isNotEmpty()) Panel { IconHeading(Lucide.Coins, "Курси Brain"); vm.currencies.forEach { Fact(it.name, it.value) } }
-            if (vm.siteOn || vm.ordersDenied || vm.home.needSite) Panel {
+            Panel {
                 IconHeading(Lucide.Globe, "Сайт Brain")
-                Muted(if (vm.siteOn) "Вхід виконано. Замовлення і звіти, яких Brain не дає через API, додаток бере із сайту."
-                    else "Увійдіть, щоб бачити всі замовлення з цінами та звіти, яких немає в API.", Modifier.padding(vertical = 6.dp))
+                Muted((if (vm.siteOn) "Вхід виконано. " else "Увійдіть, щоб бачити термін доставки товарів. ") +
+                    (if (vm.siteOn) "Звідти додаток бере термін доставки, а також " else "Звідти додаток братиме також ") +
+                    (if (vm.ordersDenied) "замовлення і звіти, яких Brain не дає через API." else "звіти, коли API їх не дає або просить зачекати."), Modifier.padding(vertical = 6.dp))
                 if (vm.siteOn) {
                     OutlinedButton({ vm.open(Screen.Site(journal = true)) }, Modifier.fillMaxWidth()) { ActionLabel(Lucide.Globe, "Відкрити сайт") }
                     TextButton(vm::siteSignOut, Modifier.fillMaxWidth()) { Text("Вийти із сайту") }
@@ -260,7 +269,7 @@ private fun UpdatePanel(vm: MainViewModel) = Panel {
         if (progress != null) {
             LinearProgressIndicator({ progress }, Modifier.fillMaxWidth().padding(vertical = 10.dp))
             Muted("Завантаження ${(progress * 100).toInt()}%")
-        } else Button(vm::installUpdate, Modifier.fillMaxWidth().padding(top = 4.dp)) { ActionLabel(Lucide.Download, "Завантажити й встановити") }
+        } else Button(vm::installUpdate, Modifier.fillMaxWidth().padding(top = 4.dp)) { ActionLabel(Lucide.Download, if (vm.updateFile != null) "Встановити" else "Завантажити й встановити") }
     }
     vm.updateError?.let { Text(it, Modifier.padding(top = 8.dp), color = MaterialTheme.colorScheme.error) }
     Muted("Нові версії публікуються на github.com/${BuildConfig.UPDATE_REPO}", Modifier.padding(top = 8.dp))
@@ -342,17 +351,17 @@ private fun ReportScreen(vm: MainViewModel, type: ReportType, filter: CardFilter
                 if (s.html == null) ActionLabel(Lucide.Eye, "Показати") else ActionLabel(Lucide.RefreshCw, "Оновити")
             }
             Button({ vm.exportXls(type) { f -> shareXls(context, f) { vm.message = "На телефоні немає додатка для Excel-файлів" } } },
-                Modifier.weight(1f), enabled = !vm.busy && !s.loading) { ActionLabel(Lucide.FileSpreadsheet, "Excel") }
+                Modifier.weight(1f), enabled = vm.exporting == null && !s.loading) { ActionLabel(Lucide.FileSpreadsheet, "Excel") }
         }
     }) { pad ->
         Column(Modifier.padding(pad).fillMaxSize(), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-            PeriodChips(s.period, listOf(1, 7, 14, 30, 90), 92) { if (!s.loading && !vm.busy) { s.period = it; vm.openSaved(type) } }
-            if (s.loading) LinearProgressIndicator(Modifier.fillMaxWidth())
+            PeriodChips(s.period, listOf(1, 7, 14, 30, 90), 92) { if (!s.loading && vm.exporting != type) { s.period = it; vm.openSaved(type) } }
+            if (s.loading || vm.exporting == type) LinearProgressIndicator(Modifier.fillMaxWidth())
             if (s.needSite) Notice("Цей звіт Brain дає лише на сайті",
                 "Увійдіть на сайт Brain у вікні додатка, і звіти, яких немає в API, додаток братиме звідти, лише для перегляду.",
                 "Увійти на сайт", Lucide.Globe) { vm.open(Screen.Site(journal = false)) }
             else s.error?.let { Text(it, Modifier.padding(horizontal = 16.dp), color = MaterialTheme.colorScheme.error) }
-            if (s.html == null && !s.loading && !vm.busy && s.error == null) Notice("Оберіть період",
+            if (s.html == null && !s.loading && vm.exporting != type && s.error == null) Notice("Оберіть період",
                 "Brain видає один тип звіту раз на 5 хвилин, тому одразу вирішіть: переглянути тут чи отримати файл Excel.", icon = Lucide.CalendarRange)
             val html = s.html
             val shown = s.shown

@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Тестова збірка має інший вигляд, щоб не сплутати її з тією, де дії справжні. -->
+<resources>
+    <string name="app_name">Опт ТЕСТ</string>
+    <color name="icon_bg">#7A3B12</color>
+</resources>

@@ -33,6 +33,10 @@ class FinishTest {
         assertEquals("23.12.2026 12:00", now.format(shipTime))
     }
 
+    @Test fun lostDraftIsNotCalledUnfinished() {
+        assertFalse(Finish.Draft.lost, "точно не" in Finish.Draft.lost); assertTrue(ship.lost, "точно не відвантажено" in ship.lost)
+    }
+
     /** Коли відповіді немає або Brain зламався посередині, не можна казати, що замовлення лишилося чернеткою. */
     @Test fun lostAnswerAsksToCheck() {
         for (e in listOf(UnknownOutcomeException(), ApiException(45, ""), ApiException(-1, ""))) {

@@ -19,6 +19,7 @@ import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.text.*
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.*
 import androidx.compose.ui.unit.*
 import com.composables.icons.lucide.*
@@ -226,14 +227,14 @@ fun fieldColors() = MaterialTheme.colorScheme.let { c ->
 }
 
 @Composable
-fun SearchField(value: String, hint: String, onChange: (String) -> Unit, onSearch: () -> Unit, onClear: () -> Unit) {
+fun SearchField(value: String, hint: String, onChange: (String) -> Unit, onSearch: () -> Unit, onClear: () -> Unit, type: KeyboardType = KeyboardType.Text) {
     val keyboard = LocalSoftwareKeyboardController.current
     OutlinedTextField(
         value, onChange, Modifier.fillMaxWidth().padding(horizontal = 16.dp), singleLine = true,
         placeholder = { Text(hint, maxLines = 1, overflow = TextOverflow.Ellipsis) }, shape = MaterialTheme.shapes.medium, colors = fieldColors(),
         leadingIcon = { Icon(Lucide.Search, null, Modifier.size(20.dp)) },
         trailingIcon = { if (value.isNotEmpty()) IconButton(onClear) { Icon(Lucide.X, "Очистити", Modifier.size(20.dp)) } },
-        keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
+        keyboardOptions = KeyboardOptions(keyboardType = type, imeAction = ImeAction.Search),
         keyboardActions = KeyboardActions(onSearch = { keyboard?.hide(); onSearch() }),
     )
 }
@@ -252,12 +253,14 @@ fun SubScreen(
         }, bottomBar = bottom, content = content,
     )
 
+/** Кнопки внизу екрана. Якщо в один рядок не вміщаються, наприклад через великий шрифт, переходять на наступний. */
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun BottomActions(content: @Composable RowScope.() -> Unit) = Surface(color = MaterialTheme.colorScheme.surfaceContainerLow) {
     Column {
         Hairline()
-        Row(Modifier.fillMaxWidth().navigationBarsPadding().imePadding().padding(16.dp, 12.dp),
-            horizontalArrangement = Arrangement.spacedBy(10.dp), verticalAlignment = Alignment.CenterVertically, content = content)
+        FlowRow(Modifier.fillMaxWidth().navigationBarsPadding().imePadding().padding(16.dp, 12.dp), Arrangement.spacedBy(10.dp),
+            Arrangement.spacedBy(4.dp), itemVerticalAlignment = Alignment.CenterVertically) { content() }
     }
 }
 

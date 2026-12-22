@@ -27,7 +27,7 @@ class SiteOrdersTest {
 
     @Test fun siteOrdersAreReadOnly() = listOf("new", "invoice", "quotation", "reserved", "ordered", "prepaid").forEach { type ->
         val o = SiteOrders.parse(page(order(type, 1)), 0).list.single()
-        assertNotNull(type, o.kind); assertFalse(type, o.canReserve || o.canShip || o.canClose)
+        assertNotNull(type, o.kind); assertFalse(type, o.open)
     }
 
     @Test fun finishedOrdersHideEstimates() {

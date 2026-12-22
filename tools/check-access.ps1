@@ -8,6 +8,9 @@
 # З параметром -SaveReport замість перевірки зберігає звіт «Замовлення (логістика)» за 90 днів у папку .local
 # (вона не потрапляє в git). Це зразок для розробки; у ньому є ваші замовлення, ім'я й телефон.
 #
+# З параметром -SaveOrders перед перевіркою зберігає в .local список замовлень за 90 днів і картку клієнта за 30 днів, як їх віддає API,
+# та перевіряє файл Excel. Це теж зразки для розробки з вашими справжніми даними, у git вони не потрапляють.
+#
 # З параметром -TestCart перевіряє кошик: додає 1 шт. товару, дивиться, чи видно його в новому сеансі,
 # 10 хвилин записує кожну зміну кошика й забирає товар назад.
 # Замовлень не створює. Відповіді Brain про цей товар зберігає в .local\cart-check.json, теж для розробки.
@@ -18,6 +21,7 @@ param(
     [string]$Api = "https://api.brain.com.ua",
     [SecureString]$Password,
     [switch]$SaveReport,
+    [switch]$SaveOrders,
     [switch]$TestCart,
     [string]$Code = "",
     [int]$PauseSeconds = 600
@@ -237,6 +241,32 @@ if ($SaveReport) {
     exit 0
 }
 
+if ($SaveOrders) {
+    $dir = Join-Path (Split-Path $PSScriptRoot) ".local"
+    New-Item -ItemType Directory -Force $dir | Out-Null
+    # Байти відповіді без змін. На екран виводимо лише розмір і код помилки.
+    function Get-Raw([string]$Path) {
+        Start-Sleep -Milliseconds 400
+        try { return ,(Invoke-WebRequest -UseBasicParsing -Uri "$Api/$Path" -TimeoutSec 180).RawContentStream.ToArray() }
+        catch { Write-Host "  Не вдалося: $($_.Exception.Message)"; return ,([byte[]]@()) }
+    }
+    function Save-Raw([string]$Name, [string]$Path, [string]$FileName) {
+        $bytes = Get-Raw $Path
+        $text = [Text.Encoding]::UTF8.GetString($bytes)
+        if ($text -match '"error_code"\s*:\s*"?(\d+)') { Write-Host ("  {0,-29} Brain відповів помилкою {1}" -f $Name, $Matches[1]); return }
+        if ($bytes.Length) { [IO.File]::WriteAllBytes((Join-Path $dir $FileName), $bytes); Write-Host ("  {0,-29} збережено {1} байтів" -f $Name, $bytes.Length) }
+    }
+    $now = (Get-Date).ToString("dd.MM.yyyy")
+    $d90 = (Get-Date).AddDays(-89).ToString("dd.MM.yyyy"); $d30 = (Get-Date).AddDays(-29).ToString("dd.MM.yyyy")
+    Save-Raw "Зразок замовлень" "orders/$sid`?date_start=$d90&date_finish=$now&limit=100&offset=0" "orders-api.json"
+    Save-Raw "Зразок картки клієнта" "report/client_card/$sid`?date_from=$d30&date_to=$now" "client-card-api.json"
+    $xls = Get-Raw "report/postal_declarations/$sid`?date_from=$d30&date_to=$now&file_type=xls"
+    $head = [BitConverter]::ToString($xls, 0, [Math]::Min(4, $xls.Length))
+    $kind = switch -Regex ($head) { "^D0-CF" { "файл xls" } "^50-4B" { "файл xlsx" } "^7B" { "відповідь JSON: " + ([Text.Encoding]::UTF8.GetString($xls, 0, [Math]::Min(120, $xls.Length))) } "^$" { "порожньо" } default { "інший вміст, починається з $head" } }
+    Write-Host ("  {0,-29} {1}, {2} байтів" -f "Excel поштових декларацій", $kind, $xls.Length)
+    Write-Host ""
+}
+
 $to = (Get-Date).ToString("dd.MM.yyyy"); $from = (Get-Date).AddDays(-30).ToString("dd.MM.yyyy")
 $period = "date_start=$from&date_finish=$to"
 $checks = [ordered]@{
@@ -247,6 +277,8 @@ $checks = [ordered]@{
     "  бронь"                      = "orders/$sid`?type=reserved&limit=1&$period"
     "  відвантаження"              = "orders/$sid`?type=ordered&limit=1&$period"
     "  відвантаження, передоплата" = "orders/$sid`?type=prepaid&limit=1&$period"
+    "Звіт: картка клієнта"         = "report/client_card/$sid"
+    "Звіт: поштові декларації"     = "report/postal_declarations/$sid"
     "Звіт: резерви"                = "report/reserves/$sid"
     "Звіт: замовлення, логістика"  = "report/order_report_logistics/$sid"
     "Звіт: залишки відвантажень"   = "report/shipment_balance_short/$sid"

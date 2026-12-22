@@ -6,6 +6,7 @@ import kotlinx.coroutines.runBlocking
 import okhttp3.mockwebserver.MockResponse
 import okhttp3.mockwebserver.MockWebServer
 import okhttp3.mockwebserver.SocketPolicy
+import org.json.JSONArray
 import org.json.JSONObject
 import org.junit.After
 import org.junit.Assert.*
@@ -82,11 +83,64 @@ class ApiTest {
         val page = api.orders("ordered", "01.12.2026", "20.12.2026", 50, 0)
         val (a, b) = page.list
         assertEquals(2, page.total)
-        assertEquals(OrderKind.Shipped, a.kind); assertFalse(a.canShip); assertFalse(a.closed)
+        assertEquals(OrderKind.Shipped, a.kind); assertFalse(a.open); assertFalse(a.closed)
         assertEquals(BigDecimal("38.01"), a.items[0].price); assertEquals("Доставка", a.comments[0].text)
-        assertEquals(OrderKind.Draft, b.kind); assertTrue(b.canShip); assertEquals(BigDecimal("10.5"), b.amount)
+        assertEquals(OrderKind.Draft, b.kind); assertTrue(b.open); assertEquals(BigDecimal("10.5"), b.amount)
         server.takeRequest()
         assertEquals("/orders/s?type=ordered&date_start=01.12.2026&date_finish=20.12.2026&limit=50&offset=0", path())
+    }
+
+    private fun order(type: String, status: String, vararg fields: Pair<String, Any>) = Order.parse(JSONObject("""{"orderID":"1","type":"$type","status":"$status",
+        "currency":"UAH","quantity":2,"amount":1269,"actual_amount":1242.12,"shipingdate":"24.12.2026 16:25","closed":null,"targetID":"65","addressID":"0",
+        "items":[{"productID":"1155","quantity":"2","price":"634.50","actual_price":"621.06","invoice_price":"0.00","delivery_time":"24.12.2026 16:25"}]}""").apply { fields.forEach { (k, v) -> put(k, v) } })
+
+    /** Сума замовлення — amount. actual_amount показує лише, скільки ті самі товари коштували б зараз. */
+    @Test fun amountIsNotTheCurrentPrice() {
+        val draft = order("Чернетка", "Нове")
+        assertEquals(BigDecimal("1269"), draft.amount); assertEquals(BigDecimal("1242.12"), draft.actualAmount)
+        assertEquals(BigDecimal("634.50"), draft.items[0].price)
+        for ((type, status) in listOf("Рахунок" to "Сформований рахунок", "Рахунок" to "Закрите", "Бронь" to "Закрите", "Відвантаження" to "Виконаний", "Відвантаження" to "Логістика")) {
+            val o = order(type, status)
+            assertEquals(BigDecimal("1269"), o.amount); assertNull("$type $status", o.actualAmount)
+        }
+    }
+
+    /** Brain не заповнює closed у закритих замовленнях: про це каже лише стан. */
+    @Test fun finishedOrdersOfferNoActions() {
+        for ((type, status) in listOf("Рахунок" to "Закрите", "Бронь" to "Закрите", "Бронь" to "Скасоване", "Рахунок" to "Виконаний"))
+            for (closed in listOf(JSONObject.NULL, "0")) assertFalse("$type $status", order(type, status, "closed" to closed).open)
+        assertTrue(order("Бронь", "Закрите").closed); assertFalse(order("Відвантаження", "Виконаний").open)
+        for ((type, status) in listOf("Чернетка" to "Нове", "Бронь" to "Заброньоване", "Рахунок" to "Сформований рахунок")) assertTrue("$type $status", order(type, status).open)
+    }
+
+    @Test fun shippingDateIsShownOnlyWhenItMeansSomething() {
+        assertEquals("24.12.2026 16:25", order("Відвантаження", "Відвантажене").shippingDate)
+        assertEquals("24.12.2026 16:25", order("Чернетка", "Нове").shippingDate)
+        for ((type, status) in listOf("Відвантаження" to "Виконаний", "Рахунок" to "Закрите", "Рахунок" to "Сформований рахунок", "Бронь" to "Закрите"))
+            assertEquals("$type $status", "", order(type, status).shippingDate)
+        assertEquals("", order("Чернетка", "Нове", "shipingdate" to "01.01.1970 00:00").shippingDate)
+    }
+
+    @Test fun changedOrderNeedsNewConsent() {
+        val seen = order("Чернетка", "Нове")
+        assertTrue(seen.same(order("Чернетка", "Нове", "comments" to JSONArray("""[{"text":"новий"}]"""))))
+        assertFalse(seen.same(order("Бронь", "Заброньоване"))); assertFalse(seen.same(order("Чернетка", "Закрите")))
+        assertFalse(seen.same(order("Чернетка", "Нове", "amount" to 1300))); assertFalse(seen.same(order("Чернетка", "Нове", "actual_amount" to 1300)))
+        assertFalse(seen.same(order("Чернетка", "Нове", "targetID" to "4"))); assertFalse(seen.same(order("Чернетка", "Нове", "accounting" to "1"))); assertFalse(seen.same(order("Чернетка", "Нове", "items" to JSONArray())))
+    }
+
+    @Test fun numberFromDocumentIsShortened() {
+        assertEquals("26000001", orderNumber("40-26000001")); assertEquals("26000001", orderNumber("4026000001"))
+        assertEquals("26000001", orderNumber(" 26000001 ")); assertEquals("40260001", orderNumber("40260001")); assertEquals("", orderNumber("№"))
+    }
+
+    @Test fun namesComeInOneRequest() = test {
+        reply("""{"status":1,"result":"s"}""")
+        reply("""{"status":1,"result":{"list":[{"productID":"7","product_code":"U0000007","name":"Кабель"}]}}""")
+        val p = api.contents(listOf("7", "8")).single()
+        assertEquals("7", p.id); assertEquals("U0000007", p.code); assertEquals("Кабель", p.name)
+        server.takeRequest()
+        server.takeRequest().run { assertEquals("/products/content/s", path); assertEquals("productIDs=7%2C8", body.readUtf8()) }
     }
 
     @Test fun reportIsReadFromEitherField() = test {

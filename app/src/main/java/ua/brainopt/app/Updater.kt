@@ -4,6 +4,7 @@ import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageInfo
 import android.content.pm.PackageManager
+import android.content.pm.Signature
 import android.net.Uri
 import android.os.Build
 import android.provider.Settings
@@ -43,9 +44,14 @@ class Updater(private val context: Context, private val repo: String = BuildConf
         parse(JSONObject(body))?.takeIf { isNewer(it.version, BuildConfig.VERSION_NAME) }
     }
 
+    private fun file(r: Release) = File(dir, "update-${r.version}.apk")
+
+    /** Файл цього релізу, якщо його вже завантажено повністю. */
+    suspend fun ready(r: Release): File? = withContext(Dispatchers.IO) { file(r).takeIf { it.length() == r.size && r.size > 0 && verify(it) == null } }
+
     suspend fun download(r: Release, progress: (Float) -> Unit): File = withContext(Dispatchers.IO) {
         dir.listFiles()?.forEach { it.delete() }
-        val file = File(dir, "update-${r.version}.apk")
+        val file = file(r)
         val digest = MessageDigest.getInstance("SHA-256")
         http.newCall(Request.Builder().url(r.apkUrl).build()).execute().use { resp ->
             if (!resp.isSuccessful) throw UpdateException("Не вдалося завантажити оновлення (HTTP ${resp.code})")
@@ -76,16 +82,20 @@ class Updater(private val context: Context, private val repo: String = BuildConf
     /** Перевіряє файл до встановлення, щоб пояснити проблему зрозуміліше, ніж системний інсталятор. */
     private fun verify(file: File): String? {
         val pm = context.packageManager
-        val flags = if (Build.VERSION.SDK_INT >= 28) PackageManager.GET_SIGNING_CERTIFICATES else 0
+        // Android 9 і 10 читають підпис файлу лише зі старим прапорцем GET_SIGNATURES, хоча віддають його через новий signingInfo.
+        @Suppress("DEPRECATION")
+        val flags = if (Build.VERSION.SDK_INT >= 28) PackageManager.GET_SIGNING_CERTIFICATES or PackageManager.GET_SIGNATURES else 0
         val apk = pm.getPackageArchiveInfo(file.path, flags) ?: return "Завантажений файл не є додатком Android"
         if (apk.packageName != context.packageName)
             return "Оновлення з GitHub встановлюються лише в release-версію додатка"
         val mine = pm.getPackageInfo(context.packageName, flags)
         if (code(apk) <= code(mine)) return "У релізі на GitHub версія не новіша за встановлену"
         if (Build.VERSION.SDK_INT >= 28) {
-            val a = apk.signingInfo?.apkContentsSigners?.map { it.toCharsString() }?.toSet()
-            val b = mine.signingInfo?.apkContentsSigners?.map { it.toCharsString() }?.toSet()
-            if (a == null || a != b) return "Оновлення підписане іншим ключем, тому Android його не встановить"
+            fun Array<Signature>?.names() = this?.map { it.toCharsString() }?.toSet().orEmpty()
+            val now = mine.signingInfo?.apkContentsSigners.names()
+            // Історія є лише в додатка з одним ключем. У ній видно, що новий ключ прийшов на зміну нашому.
+            val past = apk.signingInfo?.takeIf { !it.hasMultipleSigners() }?.signingCertificateHistory.names()
+            if (!sameSigner(now, apk.signingInfo?.apkContentsSigners.names(), past)) return "Оновлення підписане іншим ключем, тому Android його не встановить"
         }
         return null
     }
@@ -109,6 +119,13 @@ class Updater(private val context: Context, private val repo: String = BuildConf
     }
 
     companion object {
+        /**
+         * Чи прийме Android оновлення з таким підписом: ключ той самий або новий, який підтверджено старим.
+         * Якщо підпис прочитати не вдалося, не заважаємо: його однаково перевірить системний інсталятор.
+         */
+        fun sameSigner(installed: Set<String>, update: Set<String>, history: Set<String>) =
+            installed.isEmpty() || update.isEmpty() || update == installed || installed.size == 1 && history.containsAll(installed)
+
         fun parse(o: JSONObject): Release? {
             if (o.optBoolean("draft") || o.optBoolean("prerelease")) return null
             val asset = o.optJSONArray("assets")?.objects()?.firstOrNull { it.str("name").endsWith(".apk", true) } ?: return null

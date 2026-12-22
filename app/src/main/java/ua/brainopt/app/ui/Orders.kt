@@ -12,9 +12,11 @@ import androidx.compose.ui.*
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.lifecycle.compose.LifecycleResumeEffect
 import com.composables.icons.lucide.*
 import kotlinx.coroutines.launch
 import ua.brainopt.app.*
@@ -30,9 +32,13 @@ fun OrdersTab(vm: MainViewModel, s: OrdersState, shipping: Boolean) {
     val scope = rememberCoroutineScope()
     // Список попереднього фільтра прибираємо одразу: інакше без зв'язку він лишався б під новим.
     val reload = { scope.launch { list.scrollToItem(0) }; s.feed.reset(); vm.loadOrders(s, true) }
+    // Brain віддає в «Броні» й закриті замовлення, а відвантажити їх уже не можна.
+    val waiting = shipping && s.kind == OrderKind.Reserved
+    val shown = if (waiting) s.feed.items.filterNot { it.closed } else s.feed.items
+    val hidden = s.feed.items.size - shown.size
     Column(Modifier.fillMaxSize()) {
         if (!shipping) SearchField(s.query, "Номер замовлення", { s.query = it.filter(Char::isDigit) },
-            reload, { s.query = ""; reload() })
+            reload, { s.query = ""; reload() }, KeyboardType.Number)
         val kinds: List<Pair<OrderKind?, String>> =
             if (shipping) listOf(OrderKind.Reserved to "До відвантаження", OrderKind.Shipped to "Відвантажені", OrderKind.Prepaid to "По передоплаті")
             else listOf<Pair<OrderKind?, String>>(null to "Усі") + OrderKind.entries.map { it to it.title }
@@ -49,10 +55,12 @@ fun OrdersTab(vm: MainViewModel, s: OrdersState, shipping: Boolean) {
                     Group { LinkRow(Lucide.Mail, "Поштові декларації", tint = SHIPPING) { vm.open(Screen.Report(ReportType.Postal)) } }
                 }
                 if (s.feed.items.isNotEmpty()) item(key = "total") {
-                    Muted(if (vm.fromSite) "Показано: ${s.feed.items.size}, дані із сайту Brain" else "Знайдено: ${s.feed.total}")
+                    Muted((if (vm.fromSite) "Показано: ${shown.size}, дані із сайту Brain" else "Знайдено: ${s.feed.total - hidden}") +
+                        if (hidden > 0) ", закритих приховано: $hidden" else if (s.byNumber) ". Пошук за номером: усі типи за два роки" else "")
                 }
-                items(s.feed.items, key = { it.id }) { OrderCard(it) { vm.open(Screen.OrderDetail(it.id)) } }
-                feedTail(s.feed, "Замовлень немає", "Змініть тип або оберіть більший період.",
+                items(shown, key = { it.id }) { OrderCard(it) { vm.open(Screen.OrderDetail(it.id)) } }
+                feedTail(s.feed, if (s.byNumber) "Такого замовлення немає" else "Замовлень немає",
+                    if (s.byNumber) "Перевірте номер: шукаємо серед усіх типів за два роки." else "Змініть тип або оберіть більший період.",
                     { vm.loadOrders(s, false) }, { vm.loadOrders(s, true) })
             }
         }
@@ -135,7 +143,7 @@ private fun ReportOrderTags(o: ReportOrder) = FlowRow(horizontalArrangement = Ar
 @Composable
 fun ReportOrderScreen(vm: MainViewModel, number: String) {
     val o = vm.logistics.orders?.firstOrNull { it.number == number }
-    SubScreen("Замовлення № $number", vm::back) { pad ->
+    SubScreen("Замовлення №\u00A0$number", vm::back) { pad ->
         if (o == null) Box(Modifier.padding(pad)) { Notice("Замовлення немає у звіті", "Поверніться до списку й оновіть його.") }
         else LazyColumn(Modifier.padding(pad).fillMaxSize(), contentPadding = PaddingValues(16.dp, 8.dp, 16.dp, 24.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp)) {
@@ -178,7 +186,7 @@ private fun OrderHead(icon: ImageVector, tint: Color, number: String, about: Str
     Row(Modifier.padding(bottom = 10.dp), Arrangement.spacedBy(12.dp), Alignment.CenterVertically) {
         IconTile(icon, tint)
         Column(Modifier.weight(1f)) {
-            FlowRow(Modifier.fillMaxWidth(), Arrangement.SpaceBetween) { Heading("№ $number", Modifier.padding(end = 12.dp)); if (amount.isNotEmpty()) Heading(amount) }
+            FlowRow(Modifier.fillMaxWidth(), Arrangement.SpaceBetween) { Heading("№\u00A0$number", Modifier.padding(end = 12.dp)); if (amount.isNotEmpty()) Heading(amount) }
             Muted(about)
         }
     }
@@ -197,29 +205,45 @@ private fun OrderCard(o: Order, onClick: () -> Unit) = Panel(onClick = onClick) 
     }
     OrderHead(icon, tint, o.id, "${shortDate(o.added)} · ${o.quantity} шт.", money(o.amount, o.currency))
     OrderTags(o)
-    if (o.kind == OrderKind.Reserved && o.reservedDate.isNotBlank()) Muted("Бронь до ${o.reservedDate}", Modifier.padding(top = 8.dp))
-    if (o.kind == OrderKind.Shipped && o.shippingDate.isNotBlank()) Muted("Відвантаження ${o.shippingDate}", Modifier.padding(top = 8.dp))
+    // Коли бронь закінчується сьогодні чи завтра, про це вже каже позначка.
+    if (o.kind == OrderKind.Reserved && !o.closed && o.reservedDate.isNotBlank() && o.soon == null) Muted("Бронь до ${o.reservedDate}", Modifier.padding(top = 8.dp))
+    if (o.shipped && o.shippingDate.isNotBlank()) Muted("Відвантаження ${o.shippingDate}", Modifier.padding(top = 8.dp))
 }
 
 @Composable
 private fun OrderTags(o: Order) = FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
     Tag(o.type, warm = o.kind == OrderKind.Reserved, strong = o.kind == OrderKind.Shipped || o.kind == OrderKind.Prepaid)
     if (o.status.isNotBlank() && o.status != o.type) Tag(o.status)
-    if (o.closed && !o.site) Tag("Закрито")
+    if (o.closed && !closedStatus(o.status)) Tag("Закрито")
+    o.soon?.let { Tag(it, warm = true) }
     if (o.newComments > 0) Tag("Нові коментарі: ${o.newComments}", warm = true)
 }
+
+private val Order.reservedDay: LocalDate? get() = runCatching { LocalDate.parse(reservedDate.take(10), apiDate) }.getOrNull()
+
+private val Order.soon get() = if (kind != OrderKind.Reserved || closed) null else when (reservedDay) {
+    LocalDate.now() -> "Бронь лише до сьогодні"
+    LocalDate.now().plusDays(1) -> "Бронь до завтра"
+    else -> null
+}
+
+/** Куди їде замовлення: пункт видачі й адреса. */
+private fun MainViewModel.place(o: Order): Pair<String, String> = Pair(
+    dirs?.targets?.firstOrNull { it.id == o.targetId }?.let { listOf(it.name, it.region).filter(String::isNotBlank).joinToString(", ") }.orEmpty(),
+    dirs?.addresses?.firstOrNull { it.id == o.addressId }?.address.orEmpty(),
+)
 
 private enum class OrderDialog { Reserve, Ship, Close }
 
 @Composable
 fun OrderDetailScreen(vm: MainViewModel, id: String) {
-    LaunchedEffect(id) { vm.loadOrder(id) }
+    LifecycleResumeEffect(id) { vm.loadOrder(id); onPauseOrDispose { } }
     val o = vm.known[id]
     var dialog by remember { mutableStateOf<OrderDialog?>(null) }
-    SubScreen("Замовлення № $id", vm::back, bottom = {
-        if (o != null && o.canShip) BottomActions {
-            OutlinedButton({ dialog = OrderDialog.Reserve }, Modifier.weight(1f), enabled = !vm.busy) {
-                Text(if (o.kind == OrderKind.Reserved) "Подовжити бронь" else "Забронювати", maxLines = 1, overflow = TextOverflow.Ellipsis)
+    SubScreen("Замовлення №\u00A0$id", vm::back, bottom = {
+        if (o != null && o.open) BottomActions {
+            OutlinedButton({ dialog = OrderDialog.Reserve }, Modifier.weight(1f), enabled = !vm.busy, contentPadding = PaddingValues(horizontal = 12.dp)) {
+                Text(if (o.kind == OrderKind.Reserved) "Подовжити\u00A0бронь" else "Забронювати", maxLines = 1, overflow = TextOverflow.Ellipsis)
             }
             Button({ dialog = OrderDialog.Ship }, Modifier.weight(1f), enabled = !vm.busy, contentPadding = PaddingValues(horizontal = 12.dp)) { ActionLabel(Lucide.Truck, "Відвантажити") }
         } else if (o != null && o.site) BottomActions {
@@ -229,11 +253,11 @@ fun OrderDetailScreen(vm: MainViewModel, id: String) {
         if (o == null) {
             Box(Modifier.padding(pad)) { Loading() }
         } else {
-            OrderBody(vm, o, pad) { dialog = OrderDialog.Close }
+            Refreshable(vm.orderLoading, false, { vm.loadOrder(id, refresh = true) }, Modifier.padding(pad).fillMaxSize()) { OrderBody(vm, o) { dialog = OrderDialog.Close } }
             when (dialog) {
-                OrderDialog.Reserve -> ReserveDialog({ dialog = null }) { vm.reserve(o, it) }
-                OrderDialog.Ship -> ShipDialog(o, { dialog = null }) { date, acc -> vm.ship(o, date, acc) }
-                OrderDialog.Close -> Confirm("Закрити замовлення № ${o.id}?",
+                OrderDialog.Reserve -> ReserveDialog(o, { dialog = null }) { vm.reserve(o, it) }
+                OrderDialog.Ship -> ShipDialog(o, vm.place(o), { dialog = null }) { date, acc -> vm.ship(o, date, acc) }
+                OrderDialog.Close -> Confirm("Закрити замовлення №\u00A0${o.id}?",
                     "Замовлення на ${money(o.amount, o.currency)} буде закрито. Відкрити його знову з додатка не можна.", "Закрити замовлення",
                     { dialog = null }) { vm.close(o) }
                 null -> Unit
@@ -243,9 +267,9 @@ fun OrderDetailScreen(vm: MainViewModel, id: String) {
 }
 
 @Composable
-private fun OrderBody(vm: MainViewModel, o: Order, pad: PaddingValues, onClose: () -> Unit) {
+private fun OrderBody(vm: MainViewModel, o: Order, onClose: () -> Unit) {
     val comments = o.comments.filter { it.text.isNotBlank() }
-    LazyColumn(Modifier.padding(pad).fillMaxSize(), contentPadding = PaddingValues(16.dp, 8.dp, 16.dp, 24.dp),
+    LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(16.dp, 8.dp, 16.dp, 24.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp)) {
         item {
             Panel {
@@ -255,11 +279,12 @@ private fun OrderBody(vm: MainViewModel, o: Order, pad: PaddingValues, onClose: 
                 Fact("Документ", o.document)
                 Fact("Створено", shortDate(o.added))
                 Fact("Бронь до", o.reservedDate)
-                if (o.reservedQuantity > 0) Fact("Заброньовано", "${o.reservedQuantity} з ${o.quantity} шт.")
-                Fact("Відвантаження", o.shippingDate)
-                val target = vm.dirs?.targets?.firstOrNull { it.id == o.targetId }
-                Fact("Доставка", target?.let { listOf(it.name, it.region).filter(String::isNotBlank).joinToString(", ") }.orEmpty())
-                Fact("Адреса", vm.dirs?.addresses?.firstOrNull { it.id == o.addressId }?.address.orEmpty())
+                if (o.reservedQuantity > 0) Fact("У броні", "${o.reservedQuantity} з ${o.quantity} шт.")
+                // До відвантаження Brain дає лише оцінку: коли товар був би готовий, якби відвантажити його зараз.
+                Fact(if (o.shipped) "Відвантаження" else "Готовність", o.shippingDate)
+                val (target, address) = vm.place(o)
+                Fact("Доставка", target)
+                Fact("Адреса", address)
                 Fact("Бухоблік", if (o.accounting) "Так" else "Ні")
                 if (o.site) Muted("Забронювати, відвантажити, закрити замовлення чи прочитати коментарі можна на сайті.", Modifier.padding(top = 8.dp))
             }
@@ -276,6 +301,8 @@ private fun OrderBody(vm: MainViewModel, o: Order, pad: PaddingValues, onClose: 
                     Text(money(i.price * i.quantity.toBigDecimal(), o.currency), fontWeight = FontWeight.SemiBold)
                 }
                 if (i.reserved > 0) Muted("У броні ${i.reserved} шт.")
+                if (i.blocked) Text("Brain заборонив вам купувати цю групу товарів. Зверніться до менеджера.", color = MaterialTheme.colorScheme.error,
+                    style = MaterialTheme.typography.bodyMedium)
             }
         }
         if (comments.isNotEmpty()) {
@@ -284,7 +311,7 @@ private fun OrderBody(vm: MainViewModel, o: Order, pad: PaddingValues, onClose: 
                 Panel { Text(c.text); Muted("${c.author}, ${shortDate(c.time)}", Modifier.padding(top = 6.dp)) }
             }
         }
-        if (o.canClose) item {
+        if (o.open) item {
             TextButton(onClose, Modifier.fillMaxWidth(), enabled = !vm.busy,
                 colors = ButtonDefaults.textButtonColors(contentColor = MaterialTheme.colorScheme.error)) { Text("Закрити замовлення") }
         }
@@ -297,15 +324,19 @@ fun DateButton(text: String, onClick: () -> Unit) = OutlinedButton(onClick) {
 }
 
 @Composable
-private fun ReserveDialog(onDismiss: () -> Unit, onConfirm: (LocalDate) -> Unit) {
-    var date by remember { mutableStateOf(LocalDate.now().plusDays(1)) }
+private fun ReserveDialog(o: Order, onDismiss: () -> Unit, onConfirm: (LocalDate) -> Unit) {
+    val current = o.reservedDay.takeIf { o.kind == OrderKind.Reserved }
+    // Пропонуємо дату, пізнішу за наявну: завтрашня скоротила б довгу бронь.
+    var date by remember { mutableStateOf(maxOf(LocalDate.now(), current ?: LocalDate.MIN).plusDays(1)) }
     var picking by remember { mutableStateOf(false) }
     AlertDialog(onDismiss, { TextButton({ onDismiss(); onConfirm(date) }) { Text("Забронювати") } },
         dismissButton = { TextButton(onDismiss) { Text("Скасувати") } },
-        title = { Text("Забронювати товар") },
+        title = { Text(if (current == null) "Забронювати №\u00A0${o.id}?" else "Подовжити бронь №\u00A0${o.id}?") },
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                current?.let { Text("Зараз бронь до ${it.format(apiDate)}.") }
                 DateButton("До ${date.format(apiDate)}") { picking = true }
+                if (current != null && date < current) Text("Це раніше, ніж зараз: бронь стане коротшою.", color = MaterialTheme.colorScheme.error)
                 Muted(RESERVE_HINT)
             }
         })
@@ -343,7 +374,7 @@ fun ColumnScope.ShipFields(f: ShipForm, hint: String) {
 }
 
 @Composable
-private fun ShipDialog(o: Order, onDismiss: () -> Unit, onConfirm: (LocalDateTime?, Boolean?) -> Unit) {
+private fun ShipDialog(o: Order, place: Pair<String, String>, onDismiss: () -> Unit, onConfirm: (LocalDateTime?, Boolean?) -> Unit) {
     val form = rememberShipForm(o.accounting)
     AlertDialog(onDismiss, {
         TextButton({
@@ -351,11 +382,15 @@ private fun ShipDialog(o: Order, onDismiss: () -> Unit, onConfirm: (LocalDateTim
             onConfirm(form.at, form.accounting.takeIf { it != o.accounting })
         }) { Text("Відвантажити") }
     }, dismissButton = { TextButton(onDismiss) { Text("Скасувати") } },
-        title = { Text("Відвантажити № ${o.id}?") },
+        title = { Text("Відвантажити №\u00A0${o.id}?") },
         text = {
             Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(10.dp)) {
                 Text("${o.quantity} шт. на ${money(o.amount, o.currency)}")
-                ShipFields(form, if (o.shippingDate.isBlank()) SHIP_HINT else "Зараз заплановано: ${o.shippingDate}.")
+                o.actualAmount?.let { Text("Ціни змінилися: зараз ці товари коштують ${money(it, o.currency)}.", color = MaterialTheme.colorScheme.tertiary) }
+                val (target, address) = place
+                if (target.isNotBlank()) Muted(target + if (address.isNotBlank()) "\n$address" else "")
+                ShipFields(form, SHIP_HINT + if (o.shippingDate.isBlank()) "" else " Орієнтовно: ${o.shippingDate}.")
+                Muted("Скасувати відвантаження в додатку не можна.")
             }
         })
 }

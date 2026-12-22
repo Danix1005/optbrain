@@ -26,4 +26,13 @@ class UpdaterTest {
         assertNull(Updater.parse(JSONObject("""{"tag_name":"v2","assets":[]}""")))
         assertNull(Updater.parse(JSONObject("""{"tag_name":"v2","prerelease":true,"assets":[{"name":"a.apk"}]}""")))
     }
+
+    @Test fun updateNeedsTheSameKeyOrItsConfirmedSuccessor() {
+        fun ok(installed: Set<String>, update: Set<String>, history: Set<String> = update) = Updater.sameSigner(installed, update, history)
+        assertTrue(ok(setOf("a"), setOf("a"))); assertFalse(ok(setOf("a"), setOf("b")))
+        assertTrue(ok(setOf("a"), setOf("b"), setOf("a", "b"))); assertFalse(ok(setOf("c"), setOf("b"), setOf("a", "b")))
+        assertFalse(ok(setOf("a", "b"), setOf("a"))); assertFalse(ok(setOf("a"), setOf("a", "b"), emptySet()))
+        // Підпис не прочитано: вирішує системний інсталятор.
+        assertTrue(ok(setOf("a"), emptySet()))
+    }
 }

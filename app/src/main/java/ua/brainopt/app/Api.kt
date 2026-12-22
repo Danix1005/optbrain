@@ -44,6 +44,9 @@ class BrainApi(
     private val writes = reads.newBuilder().retryOnConnectionFailure(false)
         .connectionPool(ConnectionPool(0, 1, TimeUnit.SECONDS)).build()
 
+    // Brain формує великі звіти довше за хвилину. Обірваний запит він однаково рахує, і наступний можна зробити лише за 5 хвилин.
+    private val reports = reads.newBuilder().readTimeout(180, TimeUnit.SECONDS).build()
+
     private val gate = Mutex()
     private val authLock = Mutex()
     private var lastCall = 0L
@@ -51,7 +54,7 @@ class BrainApi(
 
     private class Raw(val bytes: ByteArray, val code: Int)
 
-    private suspend fun send(url: HttpUrl, form: Map<String, String>?): Raw {
+    private suspend fun send(url: HttpUrl, form: Map<String, String>?, client: OkHttpClient = if (form != null) writes else reads): Raw {
         repeat(3) { attempt ->
             gate.withLock {
                 val wait = lastCall + minGapMs - System.nanoTime() / 1_000_000
@@ -62,7 +65,7 @@ class BrainApi(
                 val req = Request.Builder().url(url).apply {
                     if (form != null) post(FormBody.Builder().apply { form.forEach { (k, v) -> add(k, v) } }.build())
                 }.build()
-                (if (form != null) writes else reads).newCall(req).execute().use { Raw(it.body!!.bytes(), it.code) }
+                client.newCall(req).execute().use { Raw(it.body!!.bytes(), it.code) }
             }
             // 429 означає, що сервер відхилив запит до виконання, тож повтор безпечний.
             if (raw.code != 429 || attempt == 2) return raw
@@ -71,7 +74,8 @@ class BrainApi(
         error("unreachable")
     }
 
-    private fun parse(raw: Raw): JSONObject {
+    /** Відповідь на сотні кілобайтів розбираємо поза головним потоком. */
+    private suspend fun parse(raw: Raw): JSONObject = withContext(Dispatchers.Default) {
         val json = try {
             JSONObject(raw.bytes.toString(Charsets.UTF_8))
         } catch (e: JSONException) {
@@ -81,7 +85,7 @@ class BrainApi(
             val code = json.int("error_code")
             throw ApiException(code, errorText(code, json.str("error_message")))
         }
-        return json
+        json
     }
 
     suspend fun login(c: Credentials): String {
@@ -105,11 +109,11 @@ class BrainApi(
         .addPathSegments(path).addPathSegment(sid)
         .apply { query.forEach { (k, v) -> addQueryParameter(k, v) } }.build()
 
-    private suspend fun raw(path: String, query: Map<String, String>, form: Map<String, String>?): Pair<Raw, JSONObject?> {
+    private suspend fun raw(path: String, query: Map<String, String>, form: Map<String, String>?, client: OkHttpClient? = null): Pair<Raw, JSONObject?> {
         var s = session(null)
         repeat(2) { attempt ->
             val raw = try {
-                send(url(path, s, query), form)
+                if (client != null) send(url(path, s, query), form, client) else send(url(path, s, query), form)
             } catch (e: IOException) {
                 // Якщо з'єднання взагалі не встановилось, запит точно не виконано.
                 val neverSent = e is java.net.UnknownHostException || e is java.net.ConnectException ||
@@ -149,7 +153,7 @@ class BrainApi(
             orderId?.let { put("orderID", it) }
         }
         val r = get("orders", q).optJSONObject("result") ?: return OrderPage(emptyList(), 0)
-        return OrderPage(r.optJSONArray("list")?.objects().orEmpty().map(Order::parse), r.int("count"))
+        return withContext(Dispatchers.Default) { OrderPage(r.optJSONArray("list")?.objects().orEmpty().map(Order::parse), r.int("count")) }
     }
 
     suspend fun reserve(orderId: String, date: String?): String =
@@ -202,7 +206,13 @@ class BrainApi(
             put("limit", "$limit"); put("offset", "$offset")
         }
         val r = get("products/$categoryId", q).optJSONObject("result") ?: return ProductPage(emptyList(), 0)
-        return ProductPage(r.optJSONArray("list")?.objects().orEmpty().map(Product::parse), r.int("count"))
+        return withContext(Dispatchers.Default) { ProductPage(r.optJSONArray("list")?.objects().orEmpty().map(Product::parse), r.int("count")) }
+    }
+
+    /** Кілька товарів одним запитом, без цін і наявності: лише щоб дізнатися назви. Яких товарів Brain не знає, тих у відповіді немає. */
+    suspend fun contents(ids: List<String>): List<Product> {
+        val r = post("products/content", mapOf("productIDs" to ids.joinToString(","))).optJSONObject("result") ?: return emptyList()
+        return withContext(Dispatchers.Default) { r.optJSONArray("list")?.objects().orEmpty().map(Product::parse) }
     }
 
     private suspend fun one(path: String): Product =
@@ -227,7 +237,7 @@ class BrainApi(
     // Звіти
 
     suspend fun reportHtml(type: ReportType, from: String, to: String): String {
-        val (raw, json) = raw("report/${type.api}", mapOf("date_from" to from, "date_to" to to), null)
+        val (raw, json) = raw("report/${type.api}", mapOf("date_from" to from, "date_to" to to), null, reports)
         if (json == null) return raw.bytes.toString(Charsets.UTF_8)
         // У документації поле зветься result, а насправді Brain віддає звіт у полі report.
         val field = listOf("report", "result").firstOrNull(json::has) ?: throw ApiException(37, errorText(37, ""))
@@ -235,7 +245,7 @@ class BrainApi(
     }
 
     suspend fun reportXls(type: ReportType, from: String, to: String): ByteArray {
-        val (raw, json) = raw("report/${type.api}", mapOf("date_from" to from, "date_to" to to, "file_type" to "xls"), null)
+        val (raw, json) = raw("report/${type.api}", mapOf("date_from" to from, "date_to" to to, "file_type" to "xls"), null, reports)
         if (json != null || raw.bytes.isEmpty()) throw ApiException(37, errorText(37, ""))
         return raw.bytes
     }
@@ -261,6 +271,11 @@ class BrainApi(
             52 -> "Тип замовлення не дозволяє цю дію"
             54 -> "Brain дозволяє запитувати один тип звіту раз на 5 хвилин. Спробуйте пізніше."
             72 -> "Перевищено максимальну кількість товарів"
+            87 -> "Замовлення не відповідає вимогам пункту видачі"
+            106 -> "На цю дату товару ще не буде в наявності. Виберіть пізнішу."
+            109 -> "Товари від різних продавців мають бути в різних замовленнях"
+            110 -> "Brain не приймає цю адресу"
+            113 -> "Цей товар можна бронювати лише до кінця поточного дня"
             115 -> "Забагато запитів. Спробуйте за кілька секунд."
             else -> original.ifBlank { "Помилка Brain" } + " (код $code)"
         }

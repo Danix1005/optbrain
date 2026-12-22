@@ -67,6 +67,11 @@ class OrdersState(kind: OrderKind?) {
     var period by mutableStateOf(Period.last(30))
     var query by mutableStateOf("")
     val feed = Feed<Order>()
+    /** Скільки з перших у списку прийшло окремим запитом: на місце в решті сторінок вони не впливають. */
+    var quotations = 0
+    /** Список на екрані знайдено за номером, без огляду на вибрані тип і період. */
+    var number by mutableStateOf<String?>(null)
+    val byNumber get() = number != null
     /** Фільтр замовлень зі звіту: true — є що відвантажити, false — усе видано, null — усі. */
     var pending by mutableStateOf(if (kind == null) null else true)
 }
@@ -128,6 +133,8 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     var tab by mutableStateOf(Tab.Home)
     val stack = mutableStateListOf<Screen>()
     var message by mutableStateOf<String?>(null)
+    /** Те, що не можна проґавити: незрозумілий чи неповний результат дії над замовленням. Лишається, поки користувач не прочитає. */
+    var notice by mutableStateOf<String?>(null); private set
     /** Триває дія, яку не можна запускати двічі. */
     var busy by mutableStateOf(false); private set
 
@@ -148,6 +155,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     private val cardForeign = mutableStateMapOf<ReportType, Boolean>()
     fun cardForeign(type: ReportType) = cardForeign[type] ?: (store.get("cardForeign.${type.api}") != null)
     val known = mutableStateMapOf<String, Order>()
+    var orderLoading by mutableStateOf(false); private set
     val names = mutableStateMapOf<String, ProductRef>()
 
     val cart = mutableStateListOf<CartItem>()
@@ -190,6 +198,11 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     val reports = mutableStateMapOf<ReportType, ReportState>()
     /** Звіти, на які API відповіло помилкою 34: до кінця сеансу беремо їх одразу із сайту. */
     private val deniedReports = HashSet<ReportType>()
+    /** Коли API востаннє віддало звіт: наступний цього типу воно дасть лише за 5 хвилин. */
+    private val reportAt = HashMap<ReportType, Long>()
+    /** Звіт, файл Excel якого зараз завантажується. */
+    var exporting by mutableStateOf<ReportType?>(null); private set
+    private var exportJob: Job? = null
 
     private val updater = Updater(app)
     var update by mutableStateOf<Release?>(null); private set
@@ -199,12 +212,14 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     /** Перевірку вже зроблено й новішої версії немає. */
     var upToDate by mutableStateOf(false); private set
     var updateBannerHidden by mutableStateOf(false)
-    private var updateFile: File? = null
+    /** Файл уже завантажено й перевірено, лишилося встановити. */
+    var updateFile by mutableStateOf<File?>(null); private set
+    private var updateCheckedAt = 0L
     private var downloadJob: Job? = null
 
     init {
         checkUpdates(manual = false)
-        store.get("unfinished")?.let { if (login != null) message = it; store.put("unfinished", null) }
+        if (login != null) notice = store.get("unfinished") else store.put("unfinished", null)
         // Версії до 1.3 не вміли прочитати відповідь Brain і зберігали замість звіту порожній файл.
         // Головний екран щодня зберігає картку клієнта, тому старі звіти прибираємо.
         val old = System.currentTimeMillis() - 60 * 86_400_000L
@@ -230,6 +245,10 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             try { attempt({ message = it }) { block() } } finally { busy = false }
         }
     }
+
+    /** Результат дії, який не можна проґавити: покажемо й після перезапуску, якщо його не встигли прочитати. */
+    private fun warn(text: String) { notice = text; store.put("unfinished", text) }
+    fun noticeRead() { notice = null; store.put("unfinished", null) }
 
     fun open(s: Screen) {
         if (s is Screen.Site) {
@@ -273,7 +292,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     private fun signedOut(reason: String?) {
-        api.forgetSession()
+        api.forgetSession(); exportJob?.cancel()
         val user = login
         store.wipe()
         if (reason != null && user != null) {
@@ -284,7 +303,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         show(Tab.Home); home.reset()
         listOf(orders, shipments).forEach { it.feed.reset(); it.query = "" }
         logistics.reset(); ordersDenied = false
-        products.reset(); known.clear(); names.clear(); details.clear(); reports.clear(); deniedReports.clear(); downloads.clear(); path.clear()
+        products.reset(); known.clear(); names.clear(); details.clear(); reports.clear(); deniedReports.clear(); reportAt.clear(); notice = null; downloads.clear(); path.clear()
         agreed = emptyList(); form = CheckoutForm(store)
         cart.clear(); cartLoaded = false; own = emptyList(); ordered = emptyMap(); others = emptyList(); cartMissing.clear()
         deliveryJob?.cancel(); deliveryQueue.clear(); delivery.clear(); sitePause = 0; doubtful = null; categories = emptyList(); dirs = null; currencies = emptyList()
@@ -303,25 +322,38 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         val f = s.feed
         if (reset) f.job?.cancel() else if (f.loading) return
         f.loading = true; f.error = null
+        val asked = s.query
+        var number: String? = null
         f.job = viewModelScope.launch {
             // Під час оновлення старий список лишається на екрані, тож помилку в його кінці не було б видно.
             val page = attempt({ if (reset && f.items.isNotEmpty()) { if (!quiet) message = it } else f.error = it }) {
                 val start = if (reset) 0 else f.offset
                 // У режимі звіту в полі пошуку може бути назва товару, а звичайний список шукає лише за номером.
-                val number = if (ordersDenied && !siteOn) null else s.query.trim().ifEmpty { null }
-                if (fromSite && !recheck) return@attempt siteOrders(s.kind, s.period, start, number, quiet)
+                // Наступні сторінки — за тим самим номером, що й перша, хоч би що тим часом набрали в полі.
+                number = if (!reset) s.number else if (ordersDenied && !siteOn) null else orderNumber(asked).ifEmpty { null }
+                // Хто шукає за номером, не мусить знати, коли й якого типу було замовлення.
+                val kind = s.kind.takeIf { number == null }
+                val period = if (number == null) s.period else SEARCH_PERIOD
+                if (fromSite && !recheck) return@attempt siteOrders(kind, period, start, number, quiet)
                 try {
-                    api.orders(s.kind?.api, s.period.from.format(apiDate), s.period.to.format(apiDate), PAGE, start, number).also {
+                    val before = if (reset) 0 else s.quotations
+                    val (from, to) = period.from.format(apiDate) to period.to.format(apiDate)
+                    val list = api.orders(kind?.api, from, to, PAGE, start - before, number)
+                    val more = if (reset && kind == OrderKind.Invoice) quotations(from, to) else emptyList()
+                    OrderPage(list.list + more, list.total + before + more.size).also {
+                        s.quotations = before + more.size
                         if (ordersDenied) {
                             if (!siteOn) { orders.query = ""; shipments.query = "" }
                             ordersDenied = false
+                            // Доступ відкрили: замовлення із сайту не мають кнопок, а звіти знову можна питати в API.
+                            known.values.removeAll { o -> o.site }; deniedReports.clear()
                             listOf(orders, shipments).filter { it !== s }.forEach { it.feed.reset() }
                         }
                     }
                 } catch (e: ApiException) {
                     if (e.code != NO_RIGHTS) throw e
                     ordersDenied = true
-                    if (siteOn) siteOrders(s.kind, s.period, start, number, quiet) else null
+                    if (siteOn) siteOrders(kind, period, start, number, quiet) else null
                 }
             }
             if (page != null) {
@@ -330,11 +362,22 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                 f.total = if (page.list.isEmpty()) f.offset else page.total
                 val have = f.items.mapTo(HashSet()) { it.id }
                 f.items.addAll(page.list.filter { it.id !in have })
+                if (s.quotations > 0) f.items.sortByDescending { it.id.toLongOrNull() ?: 0 }
                 page.list.forEach { known[it.id] = it }
-                f.loaded = true
+                f.loaded = true; s.number = number
             }
             f.loading = false
         }
+    }
+
+    /** Частину рахунків Brain вважає окремим типом і за type=invoice не віддає, хоч і називає їх так само. Їх небагато, тож беремо всі. */
+    private suspend fun quotations(from: String, to: String): List<Order> {
+        val all = ArrayList<Order>()
+        do {
+            val p = api.orders("quotation", from, to, 100, all.size, null)
+            all += p.list
+        } while (p.list.isNotEmpty() && all.size < p.total)
+        return all
     }
 
     private suspend fun siteOrders(kind: OrderKind?, p: Period, offset: Int, number: String?, quiet: Boolean = false): OrderPage? = try {
@@ -362,7 +405,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         othersUntil = System.currentTimeMillis() + 60_000
         loadCart()
         viewModelScope.launch { delay(6_000); loadCart() }
-        if (!journal || !fromSite) return
+        if (!journal) return
         (stack.lastOrNull() as? Screen.OrderDetail)?.let { screen ->
             viewModelScope.launch { attempt({ message = "Не вдалося оновити замовлення. $it" }) { refreshOrder(screen.id) } }
         }
@@ -408,7 +451,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
-    private fun isFresh(time: Long) = System.currentTimeMillis() - time < 300_000
+    private fun isFresh(time: Long) = System.currentTimeMillis() - time < REPORT_GAP
 
     /** Оновлення в режимі звіту: спершу перевіряємо, чи не відкрив Brain звичайний список. */
     fun retryOrders(s: OrdersState) {
@@ -440,8 +483,11 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         if (ordersDenied && !siteOn && !isFresh(logistics.loadedAt)) loadLogistics(orders.period, true)
     }
 
-    /** since: коли замовлення створено, якщо це відомо з іншого джерела. Замовлення можуть відкрити й до того, як завантажено список. */
-    private suspend fun refreshOrder(id: String, since: LocalDate? = null) {
+    /**
+     * Повертає, чи вдалося прочитати. За самим known цього не видно: незмінене замовлення лишається там тим самим об'єктом.
+     * since: коли замовлення створено, якщо це відомо з іншого джерела. Замовлення можуть відкрити й до того, як завантажено список.
+     */
+    private suspend fun refreshOrder(id: String, since: LocalDate? = null): Boolean {
         val added = known[id]?.added?.take(10)?.let { runCatching { LocalDate.parse(it) }.getOrNull() }
         val from = added ?: since?.minusDays(1) ?: LocalDate.now().minusDays(90)
         val page = if (fromSite) siteOrders(null, Period(from, LocalDate.now()), 0, id) else try {
@@ -452,7 +498,8 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             if (!siteOn) throw e
             siteOrders(null, Period(from, LocalDate.now()), 0, id)
         }
-        page?.list?.firstOrNull { it.id == id }?.let { known[id] = it }
+        known[id] = page?.list?.firstOrNull { it.id == id } ?: return false
+        return true
     }
 
     /** Замовлення з картки клієнта: у документах номер має вигляд 40-26000000, а в журналі це замовлення 26000000. */
@@ -474,47 +521,71 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
-    fun loadOrder(id: String) {
+    /** Копія зі списку могла застаріти, тому щоразу перечитуємо замовлення, а поки що показуємо її. refresh: користувач сам потягнув екран донизу. */
+    fun loadOrder(id: String, refresh: Boolean = false) {
         viewModelScope.launch {
-            if (known[id] == null) attempt({ message = it }) { refreshOrder(id) }
-            known[id]?.items?.filter { it.name.isBlank() }?.forEach { resolveName(it.productId) }
+            val copy = known[id] != null
+            // Під час дії замовлення перечитає вона сама. Сайт повільніший, тож без прохання його не турбуємо.
+            if (!copy || refresh || !fromSite && !busy) {
+                orderLoading = true
+                try { attempt({ if (!copy || refresh) message = it }) { refreshOrder(id) } } finally { orderLoading = false }
+            }
+            resolveNames(known[id]?.items.orEmpty().filter { it.name.isBlank() }.map { it.productId })
         }
         loadDirs()
     }
 
     private val resolving = mutableSetOf<String>()
 
-    /** Замовлення й кошик не містять назв товарів, тому беремо їх із кешу або з картки товару. */
-    private suspend fun resolveName(id: String) {
-        if (names[id] != null || !resolving.add(id)) return
+    /** Замовлення й кошик не містять назв товарів, тому беремо їх із пам'яті телефону, а решту питаємо одним запитом. */
+    private suspend fun resolveNames(ids: List<String>) {
+        val wanted = ids.distinct().filter { id -> names[id] == null && store.productRef(id)?.also { names[id] = it } == null && resolving.add(id) }
         try {
-            store.productRef(id)?.let { names[id] = it; return }
-            attempt({}) { api.product(id) }?.let { store.remember(listOf(it)); names[id] = ProductRef(id, it.code, it.name) }
-        } finally { resolving.remove(id) }
+            wanted.chunked(50).forEach { part -> attempt({}) { api.contents(part) }?.let(::rememberNames) }
+            wanted.filter { names[it] == null }.forEach { id -> attempt({}) { api.product(id) }?.let { rememberNames(listOf(it)) } }
+        } finally { resolving -= wanted.toSet() }
     }
 
-    fun reserve(o: Order, date: LocalDate?) = action {
-        val actual = api.reserve(o.id, date?.format(apiDate))
-        message = "Замовлення ${o.id} заброньовано" + if (actual.isNotBlank()) " до $actual" else ""
-        afterOrderChange(o.id)
-    }
+    fun reserve(o: Order, date: LocalDate) = change(o, Finish.Reserve(date)) { reserved(o.id, date) }
 
-    fun ship(o: Order, at: LocalDateTime?, accounting: Boolean?) = action {
+    fun ship(o: Order, at: LocalDateTime?, accounting: Boolean?) = change(o, Finish.Ship(at, accounting == true)) {
         api.ship(o.id, at?.format(shipTime), accounting)
         message = "Замовлення ${o.id} передано на відвантаження"
-        afterOrderChange(o.id)
     }
 
-    fun close(o: Order) = action {
+    fun close(o: Order) = change(o) {
         api.close(o.id)
         message = "Замовлення ${o.id} закрито"
-        afterOrderChange(o.id)
     }
 
-    private suspend fun afterOrderChange(id: String) {
-        // Дію вже виконано, тож помилка оновлення не має виглядати як помилка дії.
-        attempt({ message = "Дію виконано, але оновити дані не вдалося. $it" }) { refreshOrder(id) }
-        ordersChanged()
+    /** Бронює й каже, до якої дати: для деяких товарів Brain не зважає на вибрану. */
+    private suspend fun reserved(id: String, date: LocalDate) {
+        val actual = api.reserve(id, date.format(apiDate))
+        if (actual.isBlank() || actual == date.format(apiDate)) message = "Замовлення $id заброньовано до ${date.format(apiDate)}"
+        else warn("Brain забронював замовлення $id лише до $actual, а не до ${date.format(apiDate)}: у ньому є товар, який довше не бронюють.")
+    }
+
+    /**
+     * Дія над замовленням з його картки. Перед нею перечитуємо замовлення: якщо воно вже не таке, як бачив користувач, нічого не робимо.
+     * Дію не повторюємо. Чим би вона не скінчилася, показуємо справжній стан замовлення.
+     */
+    private fun change(o: Order, how: Finish? = null, act: suspend () -> Unit) = action {
+        how?.expired(LocalDateTime.now())?.let { message = it; return@action }
+        if (!refreshOrder(o.id)) { message = "Не вдалося перечитати замовлення ${o.id}, тому нічого не зроблено. Спробуйте ще раз."; return@action }
+        if (known[o.id]?.same(o) != true) {
+            message = "Замовлення ${o.id} змінилося, поки було відкрите. Перевірте його й повторіть."
+            ordersChanged(quiet = true); return@action
+        }
+        val error = try { act(); null } catch (e: CancellationException) { throw e } catch (e: Exception) { e }
+        val lost = "Brain не підтвердив дію над замовленням ${o.id}, але вона могла виконатися."
+        val unknown = error != null && !error.surelyNotDone()
+        if (unknown) warn("$lost Перевірте його стан, перш ніж повторювати.")
+        else if (error != null) attempt({ message = it }) { throw error }
+        if (login == null) return@action
+        // Помилка оновлення не має виглядати як помилка дії.
+        val read = attempt({ if (error == null) message = "Дію виконано, але оновити дані не вдалося. $it" }) { refreshOrder(o.id) } == true
+        if (unknown && !read && login != null) warn("$lost Оновити його не вдалося: на екрані стан до цієї дії. Перевірте замовлення, перш ніж повторювати.")
+        ordersChanged(quiet = true)
     }
 
     // Каталог
@@ -599,7 +670,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             attempt({ cartError = it }) { cartLock.withLock { tell(syncCart()) } }
             cartLoading = false
             loadDelivery(cart.map { it.productId })
-            (cart.map { it.productId } + cartMissing.map { it.id }).forEach { resolveName(it) }
+            resolveNames(cart.map { it.productId } + cartMissing.map { it.id })
         }
     }
 
@@ -870,8 +941,10 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                 store.put("unfinished", null)
                 // 46 — кошик порожній: можливо, його щойно замовили без нас.
                 if (e.surelyNotDone() && (e as? ApiException)?.code != 46) { saveOwn(before); saveOrdered(orderedBefore) }
-                if (how != Finish.Draft && !e.surelyNotDone()) { message = how.lost; return@action }
-                throw e
+                if (e.surelyNotDone()) throw e
+                // Список завантажено ще до замовлення. Показуємо лише свіжий, інакше його створили б удруге.
+                warn(how.lost); showOrders(); orders.feed.reset(); ordersChanged(quiet = true)
+                return@action
             }
             // Замовлено все, що було в кошику. Решта, про яку ще питаємо, лишається.
             .also { saveOwn(OwnCart.missing(before, cart)); others = OwnCart.missing(others, cart) }
@@ -881,8 +954,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         val number = id.ifBlank { "(номер невідомий)" }
         message = if (how == Finish.Draft) "Замовлення $number збережено чернеткою" else how.started(number)
         if (how != Finish.Draft) withContext(Dispatchers.IO) { store.putNow("unfinished" to how.interrupted(number)) }
-        show(Tab.Orders); form = CheckoutForm(store)
-        orders.kind = null; orders.pending = null; orders.query = ""; orders.period = Period.last(30)
+        showOrders(); form = CheckoutForm(store)
         attempt({}) { cartLock.withLock { syncCart() } }
         if (id.isNotBlank()) {
             attempt({}) { refreshOrder(id) }
@@ -892,27 +964,34 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             if (known[id] != null && stack.isEmpty() && tab == Tab.Orders) open(Screen.OrderDetail(id))
         }
         if (checkOrder(id, sent, mine, how) && how != Finish.Draft) finishOrder(id, how)
-        store.put("unfinished", null)
+        store.put("unfinished", notice)
         ordersChanged(quiet = how != Finish.Draft)
+    }
+
+    /** Усі свіжі замовлення: нове має бути вгорі, хоч який фільтр стояв раніше. */
+    private fun showOrders() {
+        show(Tab.Orders)
+        orders.kind = null; orders.pending = null; orders.query = ""; orders.period = Period.last(30)
     }
 
     /** Другий крок після створення чернетки. Не повторюється: якщо відповіді немає, дія могла виконатися. */
     private suspend fun finishOrder(id: String, how: Finish) {
         val draft = known[id]
-        val result = try {
-            if (how is Finish.Reserve) {
-                val actual = api.reserve(id, how.date.format(apiDate))
-                "Замовлення $id заброньовано" + if (actual.isNotBlank()) " до $actual" else ""
-            } else {
+        var done = false
+        try {
+            if (how is Finish.Reserve) reserved(id, how.date) else {
                 val ship = how as Finish.Ship
                 // Чернетку Brain міг створити і з бухобліком, і без нього.
                 api.ship(id, ship.at?.format(shipTime), ship.accounting.takeIf { it != draft?.accounting })
-                "Замовлення $id передано на відвантаження"
+                message = "Замовлення $id передано на відвантаження"
             }
-        } catch (e: CancellationException) { throw e } catch (e: Exception) { how.failed(id, e) }
-        message = result; store.put("unfinished", null)
-        attempt({}) { refreshOrder(id) }
-        if (draft != null && known[id] === draft) message = result.trimEnd('.') + ". Оновити дані не вдалося: показано стан до цієї дії."
+            done = true
+            store.put("unfinished", notice)
+        } catch (e: CancellationException) { throw e } catch (e: Exception) { warn(how.failed(id, e)) }
+        val read = attempt({}) { refreshOrder(id) } == true
+        if (read || draft == null || login == null) return
+        if (done) message = "Дію над замовленням $id виконано, але оновити його не вдалося: на екрані стан до цієї дії."
+        else notice?.let { warn("$it Оновити замовлення не вдалося: на екрані його стан до цієї дії.") }
     }
 
     /**
@@ -922,7 +1001,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     private suspend fun checkOrder(id: String, sent: List<CartItem>, mine: List<OwnItem>, how: Finish): Boolean {
         val made = known[id]?.items.orEmpty()
         if (made.isEmpty()) {
-            message = "Створено замовлення ${id.ifBlank { "(номер невідомий)" }}. Додаток не зміг прочитати його товари, тож звірте їх на сайті." + how.held
+            warn("Створено замовлення ${id.ifBlank { "(номер невідомий)" }}. Додаток не зміг прочитати його товари, тож звірте їх на сайті." + how.held)
             return false
         }
         if (!Ordered.differs(sent, made)) return true
@@ -935,8 +1014,8 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                 syncCart()
             }
         }
-        message = "Замовлення $id відрізняється від кошика: сайт змінив кошик під час оформлення." + how.held + " Перевірте товари в замовленні." +
-            if (cartMissing.isNotEmpty()) " Те, що до нього не потрапило, можна повернути в кошику." else ""
+        warn("Замовлення $id відрізняється від кошика: сайт змінив кошик під час оформлення." + how.held + " Перевірте товари в замовленні." +
+            if (cartMissing.isNotEmpty()) " Те, що до нього не потрапило, можна повернути в кошику." else "")
         return false
     }
 
@@ -1007,6 +1086,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             // Свіжіший файл міг з'явитися і з екрана звіту.
             withContext(Dispatchers.IO) { savedHome() }?.let { (period, time) -> if (time > h.loadedAt) runCatching { show(period) } }
             // needSite: користувач щойно ввійшов саме заради свіжої картки, хоч наявна й не стара.
+            if (refresh) deniedReports -= ReportType.ClientCard
             if (refresh || h.needSite || h.shown != p || System.currentTimeMillis() - h.loadedAt > HOME_STALE) attempt({ h.error = it }) {
                 try { downloadReport(ReportType.ClientCard, p) }
                 catch (e: CancellationException) { throw e }
@@ -1042,19 +1122,38 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
      * увійшов сам. Якщо не ввійшов, SiteLoginException: екран запропонує ввійти. Друге значення: звіт узято із сайту.
      */
     private suspend fun fetchReport(type: ReportType, p: Period): Pair<String, Boolean> {
+        var tooOften: ApiException? = null
         if (type !in deniedReports) try {
-            return api.reportHtml(type, p.from.format(apiDate), p.to.format(apiDate)) to false
+            return limited(type) { api.reportHtml(type, p.from.format(apiDate), p.to.format(apiDate)) } to false
         } catch (e: ApiException) {
-            if (e.code != NO_RIGHTS || !type.site) throw e
-            deniedReports += type
+            when {
+                !type.site -> throw e
+                e.code == NO_RIGHTS -> deniedReports += type
+                // Сайт такого обмеження не має.
+                e.code == TOO_OFTEN && siteOn -> tooOften = e
+                else -> throw e
+            }
         }
         if (!siteOn) throw SiteLoginException()
         try {
-            return SiteReports.parse(site.read(SiteReports.path(type, p))) to true
+            val text = site.read(SiteReports.path(type, p))
+            return withContext(Dispatchers.Default) { SiteReports.parse(text) } to true
         } catch (e: SiteLoginException) {
             siteOn = false; store.put("site", null)
-            throw e
-        }
+            // Через API звіт доступний, лише зачекати: вхід на сайт тут не обов'язковий.
+            tooOften?.let { message = "Сайт Brain просить увійти ще раз. ${it.message}" }
+            throw tooOften ?: e
+        } catch (e: CancellationException) { throw e } catch (e: Exception) { throw tooOften ?: e }
+    }
+
+    /** Запит звіту до API. Якщо Brain просить зачекати, кажемо, до котрої години. */
+    private suspend fun <T> limited(type: ReportType, request: suspend () -> T): T = try {
+        request().also { reportAt[type] = System.currentTimeMillis() }
+    } catch (e: ApiException) {
+        val next = (reportAt[type] ?: 0) + REPORT_GAP
+        if (e.code != TOO_OFTEN || next <= System.currentTimeMillis()) throw e
+        val time = java.time.Instant.ofEpochMilli(next + 60_000).atZone(java.time.ZoneId.systemDefault()).format(DateTimeFormatter.ofPattern("HH:mm"))
+        throw ApiException(TOO_OFTEN, "Brain віддає через API один звіт раз на 5 хвилин, на екран чи в Excel. Наступний раз можна о $time.")
     }
 
     /** Показує збережений звіт за обраний період, не витрачаючи ліміт запитів. */
@@ -1070,6 +1169,8 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         if (s.loading) return
         val p = s.period
         s.loading = true; s.error = null; s.needSite = false
+        // Користувач просить свіжий звіт: можливо, доступ до нього вже відкрили.
+        if (force) deniedReports -= type
         viewModelScope.launch {
             val f = file(type, p, "html")
             attempt({ s.error = it }) {
@@ -1081,22 +1182,28 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
+    /** Великий файл Brain готує до трьох хвилин, тому кошик і замовлення тим часом працюють. */
     fun exportXls(type: ReportType, onReady: (File) -> Unit) {
+        if (exporting != null) return
         val p = report(type).period
-        if (type in deniedReports) { message = EXCEL_ON_SITE; return }
-        action {
-            val f = file(type, p, "xls")
-            if (!f.exists() || !isFresh(f.lastModified())) {
-                val bytes = try {
-                    api.reportXls(type, p.from.format(apiDate), p.to.format(apiDate))
-                } catch (e: ApiException) {
-                    if (e.code != NO_RIGHTS || !type.site) throw e
-                    deniedReports += type; message = EXCEL_ON_SITE
-                    return@action
+        exporting = type
+        exportJob = viewModelScope.launch {
+            try {
+                attempt({ message = it }) {
+                    val f = file(type, p, "xls")
+                    if (!f.exists() || !isFresh(f.lastModified())) {
+                        val bytes = try {
+                            limited(type) { api.reportXls(type, p.from.format(apiDate), p.to.format(apiDate)) }
+                        } catch (e: ApiException) {
+                            if (e.code != NO_RIGHTS || !type.site) throw e
+                            message = EXCEL_ON_SITE
+                            return@attempt
+                        }
+                        withContext(Dispatchers.IO) { f.writeBytes(bytes) }
+                    }
+                    onReady(f)
                 }
-                withContext(Dispatchers.IO) { f.writeBytes(bytes) }
-            }
-            onReady(f)
+            } finally { exporting = null }
         }
     }
 
@@ -1108,8 +1215,9 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         viewModelScope.launch {
             try {
                 val r = updater.check()
-                if (r?.version != update?.version) updateFile = null
-                update = r; upToDate = r == null
+                // Файл міг лишитися від минулого запуску: Android інколи закриває додаток, коли дозволяють встановлення.
+                if (r?.version != update?.version) { updateBannerHidden = false; updateFile = r?.let { updater.ready(it) } }
+                update = r; upToDate = r == null; updateCheckedAt = System.currentTimeMillis()
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
@@ -1118,6 +1226,9 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             } finally { updateChecking = false }
         }
     }
+
+    /** Додаток може не закриватися кілька днів, тож перевіряємо не лише під час запуску. */
+    fun checkUpdatesAgain() { if (System.currentTimeMillis() - updateCheckedAt > 12 * 3_600_000L) checkUpdates(manual = false) }
 
     fun installUpdate() {
         val r = update ?: return
@@ -1151,6 +1262,8 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         const val PAGE = 50
         const val NO_RIGHTS = 34
         const val TOO_OFTEN = 54
+        const val REPORT_GAP = 300_000L
+        val SEARCH_PERIOD get() = Period.last(730)
         const val HOME_DAYS = 30L
         const val HOME_STALE = 15 * 60_000L
         val HOME_FILE = Regex("""client_card_(\d{2}\.\d{2}\.\d{4})-(\d{2}\.\d{2}\.\d{4})\.html""")

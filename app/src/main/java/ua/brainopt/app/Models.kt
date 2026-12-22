@@ -24,6 +24,14 @@ fun money(value: BigDecimal, currency: String): String {
     return when (currency.uppercase()) { "UAH" -> "$n ₴"; "USD" -> "$n $"; else -> "$n $currency" }
 }
 
+/** Стани, після яких замовлення вже не змінити. Назви в API й на сайті однакові. */
+fun closedStatus(status: String) = status.lowercase() in setOf("закрите", "скасоване")
+fun finishedStatus(status: String) = closedStatus(status) || status.lowercase() in setOf("відвантажене", "виконаний", "повернення")
+const val BILLED = "Сформований рахунок"
+
+/** У документах номер має вигляд 40-26000000, а замовлення шукають лише за останньою частиною. */
+fun orderNumber(text: String) = text.filter(Char::isDigit).let { if (it.length == 10 && it.startsWith("40")) it.drop(2) else it }
+
 enum class OrderKind(val api: String, val title: String, val names: List<String>) {
     Draft("new", "Чернетки", listOf("чернетка", "черновик")),
     Invoice("invoice", "Рахунки", listOf("рахунок", "счет", "счёт")),
@@ -45,7 +53,10 @@ data class OrderItem(
     val productId: String, val quantity: Int, val price: BigDecimal, val reserved: Int, val deliveryTime: String,
     /** Назву й код дає лише сайт: API повертає самий ідентифікатор товару. */
     val name: String = "", val code: String = "",
-)
+) {
+    /** Brain заборонив купувати цю групу товарів. */
+    val blocked get() = deliveryTime == "blocked"
+}
 
 data class OrderComment(val time: String, val author: String, val text: String)
 
@@ -58,31 +69,47 @@ data class Order(
     val site: Boolean = false, val document: String = "", val actualAmount: BigDecimal? = null, val newComments: Int = 0,
 ) {
     val kind get() = OrderKind.of(type)
-    private val shipped get() = kind == OrderKind.Shipped || kind == OrderKind.Prepaid
-    val canReserve get() = !site && !closed && !shipped
-    val canShip get() = !site && !closed && !shipped
-    val canClose get() = !site && !closed && !shipped
+    val shipped get() = kind == OrderKind.Shipped || kind == OrderKind.Prepaid
+    /** Чи можна ще забронювати, відвантажити або закрити через API. */
+    val open get() = !site && !closed && !finishedStatus(status) && !shipped
+
+    /** Чи це те саме замовлення, що його бачив користувач, коли погоджувався на дію. */
+    fun same(o: Order) = kind == o.kind && open == o.open && accounting == o.accounting && currency == o.currency && targetId == o.targetId && addressId == o.addressId &&
+        amount.compareTo(o.amount) == 0 && (actualAmount ?: amount).compareTo(o.actualAmount ?: o.amount) == 0 && goods() == o.goods()
+    private fun goods() = items.map { Triple(it.productId, it.quantity, it.price.stripTrailingZeros()) }.toSet()
 
     companion object {
-        fun parse(o: JSONObject) = Order(
-            id = o.str("orderID"), type = o.str("type"), status = o.str("status"), currency = o.str("currency"),
-            quantity = o.int("quantity"),
-            amount = o.dec("actual_amount").takeIf { it.signum() != 0 } ?: o.dec("amount"),
-            reservedDate = o.str("reserveddate"), reservedQuantity = o.int("reservedquantity"),
-            shippingDate = o.str("shipingdate"), accounting = o.flag("accounting"),
-            closed = o.str("closed").let { it.isNotBlank() && it != "0" && it != "false" },
-            targetId = o.str("targetID"), addressId = o.str("addressID"), added = o.str("add_time"),
-            items = o.optJSONArray("items")?.objects().orEmpty().map {
-                OrderItem(
-                    it.str("productID"), it.int("quantity"),
-                    it.dec("actual_price").takeIf { p -> p.signum() != 0 } ?: it.dec("price"),
-                    it.int("reservedquantity"), it.str("delivery_time"),
-                )
-            },
-            comments = o.optJSONArray("comments")?.objects().orEmpty().map {
-                OrderComment(it.str("publication_time"), it.str("author"), it.str("text").replace(Regex("-{5,}"), "").trim())
-            },
-        )
+        private val RULER = Regex("-{5,}")
+
+        fun parse(o: JSONObject): Order {
+            val kind = OrderKind.of(o.str("type"))
+            val status = o.str("status").trim()
+            val amount = o.dec("amount")
+            // Поле closed у закритих замовлень буває порожнім і "0", тож головне тут стан.
+            val closed = closedStatus(status) || o.flag("closed")
+            val finished = closed || finishedStatus(status)
+            return Order(
+                id = o.str("orderID"), type = o.str("type"), status = status, currency = o.str("currency"), quantity = o.int("quantity"),
+                // actual_amount — не сума замовлення, а скільки ці товари коштували б зараз. Те саме з actual_price.
+                amount = amount,
+                actualAmount = o.dec("actual_amount").takeIf {
+                    !finished && kind != OrderKind.Shipped && kind != OrderKind.Prepaid && status != BILLED && it.signum() > 0 && it.compareTo(amount) != 0
+                },
+                reservedDate = o.str("reserveddate"), reservedQuantity = o.int("reservedquantity"),
+                // Дата тут є завжди, але для рахунків і завершених замовлень це умовний час «якби відвантажити зараз». Справжня вона лише у відвантажених.
+                shippingDate = o.str("shipingdate").takeUnless {
+                    kind == OrderKind.Invoice || finished && !status.equals("Відвантажене", true) || it.contains(".1970")
+                }.orEmpty(),
+                accounting = o.flag("accounting"), closed = closed,
+                targetId = o.str("targetID"), addressId = o.str("addressID"), added = o.str("add_time"),
+                items = o.optJSONArray("items")?.objects().orEmpty().map {
+                    OrderItem(it.str("productID"), it.int("quantity"), it.dec("price"), it.int("reservedquantity"), it.str("delivery_time"))
+                },
+                comments = o.optJSONArray("comments")?.objects().orEmpty().map {
+                    OrderComment(it.str("publication_time"), it.str("author"), it.str("text").replace(RULER, "").trim())
+                },
+            )
+        }
     }
 }
 

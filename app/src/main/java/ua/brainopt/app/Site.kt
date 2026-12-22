@@ -44,8 +44,7 @@ object SiteOrders {
     fun path(kind: OrderKind?, period: Period, offset: Int, number: String?): String = "get_orders?" + listOf(
         "dateStart" to period.from.format(apiDate), "dateFinish" to period.to.format(apiDate),
         "type" to when (kind) { null -> ""; OrderKind.Invoice -> "invoice,quotation"; else -> kind.api },
-        // У документах номер має вигляд 40-26000000, а журнал шукає лише за останньою частиною.
-        "orderSearch" to number.orEmpty().let { if (it.length == 10 && it.startsWith("40")) it.drop(2) else it },
+        "orderSearch" to orderNumber(number.orEmpty()),
         "subsidiaryFilter" to "all", "sortorder" to "desc", "page" to "${offset / PAGE + 1}",
     ).joinToString("&") { (k, v) -> "$k=${URLEncoder.encode(v, "UTF-8")}" }
 
@@ -62,17 +61,17 @@ object SiteOrders {
 
     private fun order(o: JSONObject): Order {
         val kind = OrderKind.of(o.str("Type"))
-        val status = o.int("StatusID")
-        val done = status in DONE
+        val status = STATUSES[o.int("StatusID")].orEmpty()
+        val done = finishedStatus(status)
         val amount = o.dec("Amount")
         return Order(
             id = o.str("OrderID"),
             type = kind?.names?.first()?.replaceFirstChar(Char::uppercase) ?: o.str("Type"),
-            status = STATUSES[status].orEmpty(), currency = o.str("Currency"), quantity = o.int("Quantity"), amount = amount,
+            status = status, currency = o.str("Currency"), quantity = o.int("Quantity"), amount = amount,
             reservedDate = o.str("Reserveddate"), reservedQuantity = o.int("Reservedquantity"),
             // Для рахунків і завершених замовлень сайт рахує умовний час «якби замовити зараз».
             shippingDate = if (done || kind == OrderKind.Invoice) "" else o.str("Shipingdate"),
-            accounting = o.flag("Accounting"), closed = status == CLOSED || status == CANCELLED,
+            accounting = o.flag("Accounting"), closed = closedStatus(status),
             targetId = o.str("TargetID"), addressId = o.str("AddressID"), added = o.str("AddDate"),
             items = o.optJSONArray("Items")?.objects().orEmpty().map {
                 OrderItem(it.str("ProductID"), it.int("Quantity"), it.dec("Price"), it.int("Reservedquantity"), it.str("DeliveryTime"),
@@ -87,15 +86,11 @@ object SiteOrders {
     }
 
     private const val CHANGED = "Сайт Brain змінив вигляд журналу, і додаток не може його прочитати. Перевірте, чи є оновлення додатка."
-    private const val CANCELLED = 5
-    private const val BILLED = 9
-    private const val CLOSED = 10
-    private val DONE = setOf(CANCELLED, CLOSED, 14, 47, 49)
 
     /** Назви станів, як їх показує сайт. */
     private val STATUSES = mapOf(
         1 to "Нове", 2 to "Обробляється", 3 to "Оплачене", 4 to "Відправлене", 5 to "Скасоване", 6 to "Сервіс", 7 to "Еквайринг",
-        8 to "Відправлене поштою", 9 to "Сформований рахунок", 10 to "Закрите", 11 to "Заброньоване", 12 to "Частково заброньоване",
+        8 to "Відправлене поштою", 9 to BILLED, 10 to "Закрите", 11 to "Заброньоване", 12 to "Частково заброньоване",
         13 to "Підготовка до відвантаження", 14 to "Відвантажене", 15 to "Частково відвантажене", 16 to "Готове до відвантаження",
         17 to "Передане до служби", 18 to "Передане кур'єру", 19 to "Логістика", 34 to "Чернетка", 36 to "Очікування поставки",
         37 to "Дата поставки підтверджена", 38 to "Ціна поставки підтверджена", 39 to "Підтвердження броні", 40 to "Помилка оплати",

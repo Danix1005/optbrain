@@ -15,7 +15,8 @@ const pad = n => String(n).padStart(2, '0');
 const stamp = d => `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} 10:15:00`;
 const parse = s => { const [d, m, y] = s.split('.').map(Number); return new Date(y, m - 1, d); };
 const page = (title, body) => `<!DOCTYPE html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>${title}</title></head><body>${body}</body></html>`;
-const status = { new: '34', invoice: '9', reserved: '11', ordered: '14', prepaid: '16' };
+const status = { new: '34', invoice: '9', quotation: '9', reserved: '11', ordered: '14', prepaid: '16' };
+const named = { 'Закрите': '10', 'Відвантажене': '14', 'Виконаний': '47' };
 const exit = '<a href="/dealer/logout">Вихід</a>';
 // Сеанс -> власний кошик цього входу.
 let sessions = new Map(), check = false, broken = '';
@@ -23,8 +24,8 @@ let sessions = new Map(), check = false, broken = '';
 /** Замовлення у вигляді, який віддає сайт: інші назви полів, назви товарів усередині, числа рядками. */
 function siteOrder(o, products) {
   const done = o.kind === 'ordered';
-  return { OrderID: o.orderID, Type: o.kind, StatusID: o.closed ? '10' : status[o.kind] || '1', DocumentNumber: `40-${o.orderID}  `, Currency: o.currency,
-    AddDate: stamp(o.date), Amount: +(+o.amount).toFixed(2), ActualAmount: +(o.amount * (o.kind === 'reserved' ? 0.95 : 1)).toFixed(2), Quantity: o.quantity,
+  return { OrderID: o.orderID, Type: o.kind, StatusID: named[o.status] || status[o.kind] || '1', DocumentNumber: `40-${o.orderID}  `, Currency: o.currency,
+    AddDate: stamp(o.date), Amount: +(+o.amount).toFixed(2), ActualAmount: o.actual_amount, Quantity: o.quantity,
     Reserveddate: o.reserveddate, Reservedquantity: o.reservedquantity || '', Shipingdate: done ? '23.12, після 18:25' : '24.12, після 11:00',
     Accounting: o.accounting, Closed: o.closed, TargetID: o.targetID, AddressID: o.addressID, IsDelete: '0', NewCommentsCount: o.kind === 'reserved' ? 1 : 0,
     Items: o.items.map(i => { const p = products.find(p => p.productID == i.productID);
