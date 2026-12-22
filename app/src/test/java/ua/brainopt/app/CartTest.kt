@@ -60,6 +60,16 @@ class CartTest {
         assertTrue(Ordered.differs(sent, listOf(item("1", 2), item("2", 5)))); assertTrue(Ordered.differs(sent, listOf(item("1", 2), item("2", 1), item("3", 1))))
     }
 
+    /** Відвантаження не скасувати, тож замовляємо лише за тими цінами, які користувач бачив. */
+    @Test fun changedPriceNeedsNewConsent() {
+        val cart = listOf(row("1", 2), row("2", 1))
+        fun usd(price: String) = cart.map { it.copy(price = BigDecimal(price)) }
+        assertTrue(OwnCart.same(cart, usd("1.00").reversed(), "USD"))
+        assertFalse(OwnCart.same(cart, usd("1.01"), "USD"))
+        assertTrue(OwnCart.same(cart, usd("1.01"), "UAH"))
+        assertFalse(OwnCart.same(cart, cart.take(1), "UAH")); assertFalse(OwnCart.same(cart, listOf(row("1", 3), row("2", 1)), "UAH"))
+    }
+
     @Test fun lostAnswerMayMeanCreatedOrder() {
         assertTrue(ApiException(46, "").surelyNotDone()); assertTrue(ConnectException().surelyNotDone())
         // Обрив, незрозуміла відповідь і збій сервера: замовлення могло створитися.

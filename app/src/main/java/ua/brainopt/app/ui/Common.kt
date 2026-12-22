@@ -214,7 +214,8 @@ fun DateDialog(initial: LocalDate, onDismiss: () -> Unit, onPick: (LocalDate) ->
 @Composable
 fun Confirm(title: String, text: String, action: String, onDismiss: () -> Unit, onConfirm: () -> Unit) = AlertDialog(
     onDismiss, { TextButton({ onDismiss(); onConfirm() }) { Text(action) } },
-    dismissButton = { TextButton(onDismiss) { Text("Скасувати") } }, title = { Text(title) }, text = { Text(text) },
+    dismissButton = { TextButton(onDismiss) { Text("Скасувати") } }, title = { Text(title) },
+    text = { Text(text, Modifier.verticalScroll(rememberScrollState())) },
 )
 
 @Composable

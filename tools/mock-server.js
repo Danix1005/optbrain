@@ -8,6 +8,13 @@
 //   /mock/browser?put=1004:2   додає товар на сайті в «іншому браузері»; без put лише відкриває там сторінку
 //   /mock/refuse?id=1003       Brain приймає запит, але цього товару в кошик не кладе; без id вимикає
 //   /mock/lose?on=1            замовлення створюється, але відповідь губиться; ?on=0 вимикає
+//   /mock/lose?on=action       бронювання й відвантаження виконуються, але відповідь губиться
+//   /mock/deny?on=1            бронювати й відвантажувати через API не можна (помилка 34); ?on=0 вимикає
+//   /mock/stale?on=1           після бронювання чи відвантаження список замовлень відповідає помилкою 45; ?on=0 вимикає
+//   /mock/slow?ms=4000         відповідь на створення замовлення затримується; ms=0 вимикає
+//   /mock/hide?on=1            нових замовлень не видно ні в API, ні на сайті; ?on=0 вимикає
+//   /mock/price?x=1.1          ціни в кошику змінилися в стільки разів; x=1 повертає
+//   /mock/accounting?on=1      Brain створює чернетки одразу з бухобліком; ?on=0 вимикає
 //   /mock/race?put=1004:1      сайт встигає замінити кошик цим товаром за мить до наступного замовлення (один раз)
 //   /mock/password?on=1        пароль на сайті змінено: старий вхід не приймається; ?on=0 вимикає
 const http = require('http');
@@ -43,7 +50,7 @@ function order(kind, shift, lines, extra = {}) {
 const kinds = ['new', 'reserved', 'ordered', 'invoice', 'ordered'];
 const orders = Array.from({ length: 70 }, (_, i) => order(kinds[i % 5], -Math.floor(i / 3), [[i % 6 === 5 ? 0 : i % 6, 1 + i % 3], [(i + 7) % 24 || 1, 2]]));
 let cart = [];
-let browser = [], refused = '', lose = false, race = null, changed = false; // стан для /mock/…
+let browser = [], refused = '', lose = '', deny = false, stale = '', slow = 0, hide = 0, rate = 1, accounting = '0', race = null, changed = false; // стан для /mock/…
 const box = { get: () => cart, set: v => { cart = v.map(c => ({ ...c })); } };
 const gone = p => p.productID % 7 === 0;
 /** Наявність Brain віддає лише в картці товару. Коли товару немає, там порожні масиви. */
@@ -62,12 +69,19 @@ http.createServer((req, res) => {
     if (s[0] === 'mock') {
       if (s[1] === 'browser') { if (q.get('put')) { const [productID, quantity] = q.get('put').split(':'); browser = browser.filter(c => c.productID != productID); if (+quantity) browser.push({ productID, quantity, comment: '' }); } box.set(browser); }
       if (s[1] === 'refuse') refused = q.get('id') || '';
-      if (s[1] === 'lose') lose = q.get('on') === '1';
+      if (s[1] === 'lose') lose = q.get('on') || '';
+      if (s[1] === 'price') rate = +q.get('x') || 1;
+      if (s[1] === 'accounting') accounting = q.get('on') === '1' ? '1' : '0';
+      if (s[1] === 'stale') stale = q.get('on') === '1' ? 'armed' : '';
+      if (s[1] === 'slow') slow = +q.get('ms') || 0;
+      if (s[1] === 'deny') deny = q.get('on') === '1';
+      if (s[1] === 'hide') hide = q.get('on') === '1' ? orders.length : 0;
       if (s[1] === 'race') { const [productID, quantity] = q.get('put').split(':'); race = [{ productID, quantity, comment: '' }]; }
       if (s[1] === 'password') { changed = q.get('on') === '1'; sessions = {}; }
-      return res.end(JSON.stringify({ cart, orders: orders.length }));
+      return res.end(JSON.stringify({ cart, orders: orders.length, last: (({ orderID, kind, reserveddate, shipingdate, accounting, quantity }) => ({ orderID, kind, reserveddate, shipingdate, accounting, quantity }))(orders[0]) }));
     }
-    if (site(req, res, u, f, orders, products, box)) return;
+    const seen = hide ? orders.slice(-hide) : orders;
+    if (site(req, res, u, f, seen, products, box)) return;
     const send = o => { res.setHeader('Content-Type', 'application/json'); res.end(JSON.stringify(o)); };
     const ok = (result, extra) => send({ status: 1, ...(result === undefined ? {} : { result }), ...extra });
     const err = (c, m = 'mock error') => send({ status: 0, error_code: c, error_message: m });
@@ -86,22 +100,26 @@ http.createServer((req, res) => {
     const find = id => orders.find(o => o.orderID === id);
     const key = s.join('/');
     if (key === 'order' && req.method === 'GET') return ok(cart.map(c => { const p = products.find(p => p.productID == c.productID);
-      return { productID: String(p.productID), product_code: p.product_code, articul: p.articul, quantity: String(c.quantity), comment: c.comment, price: p.price, price_uah: p.price_uah }; }));
+      return { productID: String(p.productID), product_code: p.product_code, articul: p.articul, quantity: String(c.quantity), comment: c.comment, price: (p.price * rate).toFixed(2), price_uah: (p.price_uah * rate).toFixed(2) }; }));
     if (key === 'order') { for (const r of JSON.parse(f.get('data'))) { cart = cart.filter(c => c.productID != r.productID); if (String(r.productID) !== refused) cart.push(r); } return ok('1'); }
     if (key === 'order/delete') { const d = JSON.parse(f.get('data')).map(r => String(r.productID)); cart = cart.filter(c => !d.includes(String(c.productID))); return ok('1'); }
     if (key === 'clear_cart') { cart = []; return ok(); }
     if (key === 'order/put') { if (race) { cart = race; race = null; } if (!cart.length) return err(46);
-      const o = order('new', 0, cart.map(c => [c.productID - 1000, +c.quantity]), { targetID: f.get('targetID'), addressID: f.get('addressID') || '0' });
-      orders.unshift(o); cart = []; if (lose) return res.destroy(); return ok({ orderID: +o.orderID }); }
+      const o = order('new', 0, cart.map(c => [c.productID - 1000, +c.quantity]), { targetID: f.get('targetID'), addressID: f.get('addressID') || '0', accounting });
+      orders.unshift(o); cart = []; if (lose === '1') return res.destroy(); return setTimeout(() => ok({ orderID: +o.orderID }), slow); }
     if (s[0] === 'order' && s[2]) { const o = find(s[1]); if (!o) return err(47); if (o.closed || o.kind === 'ordered') return err(48);
+      if (stale) stale = 'on';
+      if (deny && s[2] !== 'close') return err(34, 'Not enough permissions. Connect to administrator.');
+      const ok = (r, extra) => lose === 'action' ? res.destroy() : send({ status: 1, ...extra });
       if (s[2] === 'reserve') { o.kind = 'reserved'; o.reserveddate = f.get('reserveddate') || dmy(day(1)); o.reservedquantity = o.quantity; return ok(undefined, { reserveddate: o.reserveddate }); }
       if (s[2] === 'ship') { o.kind = 'ordered'; o.status = 'Обробка'; o.shipingdate = f.get('shipingdate') || dmy(day()) + ' 18:00'; if (f.get('accounting')) o.accounting = f.get('accounting'); return ok(); }
       if (s[2] === 'close') { o.closed = '1'; return ok(); } }
+    if (key === 'orders' && stale === 'on') return err(45);
     if (key === 'orders') { const d = x => new Date(x.split('.').reverse().join('-') + 'T00:00:00'); const now = new Date();
       // Як у Brain: без обох дат береться період від першого числа поточного місяця до сьогодні.
       const own = q.get('date_start') && q.get('date_finish');
       const a = own ? d(q.get('date_start')) : new Date(now.getFullYear(), now.getMonth(), 1), b = own ? +d(q.get('date_finish')) + 864e5 : +now;
-      return ok(page(orders.filter(o => (!q.get('type') || o.kind === q.get('type')) && (!q.get('orderID') || o.orderID === q.get('orderID')) && o.date >= a && o.date < b)
+      return ok(page(seen.filter(o => (!q.get('type') || o.kind === q.get('type')) && (!q.get('orderID') || o.orderID === q.get('orderID')) && o.date >= a && o.date < b)
         .map(({ kind, date, ...o }) => ({ ...o, type: types[kind], add_time: ymd(date) })))); }
     if (key === 'categories') return ok([[11, 1, "Комп'ютери"], [21, 1, 'Ноутбуки'], [12, 11, 'Комплектуючі'], [13, 11, 'Монітори']].map(([categoryID, parentID, name]) => ({ categoryID, parentID, realcat: 0, name })));
     if (s[0] === 'products') { const t = (q.get('search') || '').toLowerCase();

@@ -38,6 +38,12 @@ object OwnCart {
         if (row.quantity == o.quantity || o.ask || o.id in written) OwnItem(o.id, row.quantity, row.comment, o.ask && o.id !in written, o.back) else null
     }
 
+    /** Чи кошик лишився тим, з яким погодився користувач: ті самі товари, кількість і ціна у валюті замовлення. */
+    fun same(a: List<CartItem>, b: List<CartItem>, currency: String): Boolean {
+        fun List<CartItem>.key() = map { Triple(it.productId, it.quantity, (if (currency == "UAH") it.priceUah else it.price).stripTrailingZeros()) }.toSet()
+        return a.key() == b.key()
+    }
+
     fun missing(own: List<OwnItem>, cart: List<CartItem>) = own.filter { o -> cart.none { it.productId == o.id } }
 }
 

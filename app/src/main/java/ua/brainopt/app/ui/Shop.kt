@@ -13,6 +13,7 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.*
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.text.*
 import androidx.compose.ui.text.font.FontWeight
@@ -24,6 +25,7 @@ import androidx.lifecycle.compose.LifecycleResumeEffect
 import coil.compose.AsyncImage
 import com.composables.icons.lucide.*
 import ua.brainopt.app.*
+import java.time.LocalDate
 import java.time.format.DateTimeFormatter
 
 @Composable
@@ -268,7 +270,7 @@ fun CartScreen(vm: MainViewModel) {
                 Heading(money(vm.cart.sumOf { it.priceUah * it.quantity.toBigDecimal() }, "UAH"))
                 Muted(money(vm.cart.sumOf { it.price * it.quantity.toBigDecimal() }, "USD"))
             }
-            Button({ vm.open(Screen.Checkout) }, enabled = !vm.busy) { Text("Оформити") }
+            Button(vm::openCheckout, enabled = !vm.busy) { Text("Оформити") }
         }
     }) { pad ->
         Refreshable(vm.cartLoading, vm.cart.isNotEmpty(), vm::loadCart, Modifier.padding(pad).fillMaxSize()) {
@@ -381,19 +383,24 @@ fun CheckoutScreen(vm: MainViewModel) {
         if (!vm.orders.feed.loaded && !vm.orders.feed.loading && !vm.ordersDenied) vm.loadOrders(vm.orders, true)
     }
     val dirs = vm.dirs
-    var currency by remember { mutableStateOf(vm.store.get("currency") ?: "UAH") }
-    var target by remember(dirs) { mutableStateOf(dirs?.targets?.firstOrNull { it.id == vm.store.get("target") }) }
+    val form = vm.form
+    val currency = form.currency
+    val target = dirs?.targets?.firstOrNull { it.id == form.target }
     val addresses = dirs?.addresses.orEmpty().filter { target?.id in it.targets }
-    var picked by remember(dirs) { mutableStateOf(dirs?.addresses?.firstOrNull { it.id == vm.store.get("address") }) }
-    val address = picked?.takeIf { it in addresses }
-    var contact by remember(dirs) { mutableStateOf(dirs?.contacts?.firstOrNull { it.id == vm.store.get("contact") }) }
-    var comment by remember { mutableStateOf("") }
+    val address = addresses.firstOrNull { it.id == form.address }
+    val contact = dirs?.contacts?.firstOrNull { it.id == form.contact }
     var confirming by remember { mutableStateOf(false) }
-    val total = vm.cart.sumOf { (if (currency == "UAH") it.priceUah else it.price) * it.quantity.toBigDecimal() }
+    // Щоразу починаємо з чернетки: забронювати чи відвантажити можна, лише вибравши це саме для цього замовлення.
+    var chosen by remember { mutableStateOf(CheckoutAction.Draft) }
+    val action = if (vm.ordersDenied && !vm.siteOn) CheckoutAction.Draft else chosen
+    var reserveDate by remember { mutableStateOf(LocalDate.now().plusDays(1)) }
+    var picking by remember { mutableStateOf(false) }
+    val ship = rememberShipForm(false)
+    val total = vm.agreed.sumOf { (if (currency == "UAH") it.priceUah else it.price) * it.quantity.toBigDecimal() }
     SubScreen("Оформлення", vm::back, bottom = {
         BottomActions {
             Heading(money(total, currency), Modifier.weight(1f))
-            Button({ confirming = true }, enabled = !vm.busy && target != null && vm.cart.isNotEmpty()) { Text("Створити замовлення") }
+            Button({ confirming = true }, enabled = !vm.busy && target != null && vm.agreed.isNotEmpty()) { Text(action.button, maxLines = 1, overflow = TextOverflow.Ellipsis) }
         }
     }) { pad ->
         Column(Modifier.padding(pad).fillMaxSize().verticalScroll(rememberScrollState()).padding(16.dp),
@@ -405,29 +412,64 @@ fun CheckoutScreen(vm: MainViewModel) {
                 Muted("Валюта замовлення")
                 SingleChoiceSegmentedButtonRow(Modifier.fillMaxWidth()) {
                     listOf("UAH" to "Гривня", "USD" to "Долар").forEachIndexed { i, (c, t) ->
-                        SegmentedButton(currency == c, { currency = c }, SegmentedButtonDefaults.itemShape(i, 2)) { Text(t) }
+                        SegmentedButton(currency == c, { form.currency = c }, SegmentedButtonDefaults.itemShape(i, 2)) { Text(t) }
                     }
                 }
                 Picker("Пункт видачі або служба доставки", target?.name ?: "Оберіть", dirs.targets, { it.name },
-                    { listOf(it.region, it.type).filter(String::isNotBlank).joinToString(" · ") }) { target = it }
+                    { listOf(it.region, it.type).filter(String::isNotBlank).joinToString(" · ") }) { form.target = it.id }
                 if (addresses.isNotEmpty()) Picker("Адреса доставки", address?.let { "${it.name}: ${it.address}" } ?: "Не вказано",
-                    listOf<Address?>(null) + addresses, { it?.name ?: "Не вказувати" }, { it?.address.orEmpty() }) { picked = it }
+                    listOf<Address?>(null) + addresses, { it?.name ?: "Не вказувати" }, { it?.address.orEmpty() }) { form.address = it?.id }
                 if (dirs.contacts.isNotEmpty()) Picker("Контактна особа", contact?.name ?: "Не вказано",
-                    listOf<Contact?>(null) + dirs.contacts, { it?.name ?: "Не вказувати" }, { it?.position.orEmpty() }) { contact = it }
-                OutlinedTextField(comment, { comment = it }, Modifier.fillMaxWidth(), label = { Text("Коментар") }, minLines = 2,
+                    listOf<Contact?>(null) + dirs.contacts, { it?.name ?: "Не вказувати" }, { it?.position.orEmpty() }) { form.contact = it?.id }
+                OutlinedTextField(form.comment, { form.comment = it }, Modifier.fillMaxWidth(), label = { Text("Коментар") }, minLines = 2,
                     shape = MaterialTheme.shapes.medium, colors = fieldColors())
-                Muted(if (vm.fromSite) ACTIONS_ON_SITE else if (vm.ordersDenied) ORDERS_ON_SITE else "Забронювати або відвантажити замовлення можна на наступному екрані.")
+                Muted("Що зробити із замовленням")
+                FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    CheckoutAction.entries.forEach { a ->
+                        if (a == CheckoutAction.Draft || !vm.ordersDenied || vm.siteOn) Choice(action == a, a.title, a.icon) { chosen = a }
+                    }
+                }
+                when (action) {
+                    CheckoutAction.Draft -> {
+                        Muted(if (vm.fromSite) ACTIONS_ON_SITE else if (vm.ordersDenied) ORDERS_ON_SITE
+                            else "Товар не резервується. Забронювати або відвантажити чернетку можна пізніше в картці замовлення.")
+                        if (vm.ordersDenied && !vm.siteOn) OutlinedButton(vm::signInFromCheckout, enabled = !vm.busy) { ActionLabel(Lucide.LogIn, "Увійти на сайт") }
+                    }
+                    CheckoutAction.Reserve -> { DateButton("До ${reserveDate.format(apiDate)}") { picking = true }; Muted(RESERVE_HINT) }
+                    CheckoutAction.Ship -> ShipFields(ship, SHIP_HINT)
+                }
             }
         }
     }
-    val t = target
-    if (confirming && t != null) Confirm("Створити замовлення?", "${vm.cart.sumOf { it.quantity }} шт. на ${money(total, currency)}\n${t.name}\n" +
-        (address?.address ?: if (addresses.isNotEmpty()) "Увага: адресу доставки не вказано." else "") +
-        vm.warnings() +
-        if (vm.fromSite) "\n\n$ACTIONS_ON_SITE" else if (vm.ordersDenied) "\n\n$ORDERS_ON_SITE" else "",
-        "Створити", { confirming = false }) { vm.checkout(currency, t, address, contact, comment.trim()) }
+    if (picking) DateDialog(reserveDate, { picking = false }) { reserveDate = it; picking = false }
+    if (confirming && target != null) {
+        val how = when (action) {
+            CheckoutAction.Draft -> Finish.Draft
+            CheckoutAction.Reserve -> Finish.Reserve(reserveDate)
+            CheckoutAction.Ship -> Finish.Ship(ship.at, ship.accounting)
+        }
+        val comment = form.comment.trim()
+        // Застереження стоять перед умовами дії: на малому екрані кінець тексту видно лише після прокручування.
+        Confirm(action.question, "${vm.agreed.sumOf { it.quantity }} шт. на ${money(total, currency)}\n${target.name}" +
+            (address?.let { "\n${it.address}" } ?: if (addresses.isNotEmpty()) "\nУвага: адресу доставки не вказано." else "") +
+            (contact?.let { "\nКонтакт: ${it.name}" } ?: "") + (if (comment.isNotEmpty()) "\nКоментар: $comment" else "") +
+            vm.warnings() +
+            when (how) {
+                Finish.Draft -> if (vm.fromSite) "\n\n$ACTIONS_ON_SITE" else if (vm.ordersDenied) "\n\n$ORDERS_ON_SITE" else ""
+                is Finish.Reserve -> "\n\nБронь до ${how.date.format(apiDate)}."
+                is Finish.Ship -> "\n\n" + (how.at?.let { "Відвантаження: ${it.format(shipTime)}." } ?: SHIP_HINT) + (if (how.accounting) " З бухобліком." else " Без бухобліку.") +
+                    " Скасувати відвантаження в додатку не можна."
+            },
+            action.button, { confirming = false }) { vm.checkout(currency, target, address, contact, comment, how) }
+    }
 }
 
-private const val ACTIONS_ON_SITE = "Забронювати або відвантажити нове замовлення можна на сайті: кнопка є в картці замовлення."
-private const val ORDERS_ON_SITE = "Brain закрив для вашого логіна список замовлень в API. Нове замовлення може з'явитися в додатку із запізненням, " +
-    "а забронювати й відвантажити його можна лише на сайті."
+private enum class CheckoutAction(val title: String, val button: String, val question: String, val icon: ImageVector) {
+    Draft("Чернетка", "Зберегти чернетку", "Зберегти чернетку?", Lucide.Save),
+    Reserve("Бронь", "Забронювати", "Створити й забронювати?", Lucide.Hourglass),
+    Ship("Відвантаження", "Відвантажити", "Створити й відвантажити?", Lucide.Truck),
+}
+
+private const val ACTIONS_ON_SITE = "Товар не резервується. Забронювати або відвантажити чернетку можна пізніше на сайті: кнопка є в картці замовлення."
+private const val ORDERS_ON_SITE = "Brain закрив для вашого логіна список замовлень в API, тож звідси можна зберегти лише чернетку. " +
+    "Щоб бронювати й відвантажувати, увійдіть на сайт: додаток має спершу звірити замовлення з кошиком."

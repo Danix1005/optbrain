@@ -292,7 +292,7 @@ private fun OrderBody(vm: MainViewModel, o: Order, pad: PaddingValues, onClose: 
 }
 
 @Composable
-private fun DateButton(text: String, onClick: () -> Unit) = OutlinedButton(onClick) {
+fun DateButton(text: String, onClick: () -> Unit) = OutlinedButton(onClick) {
     ActionLabel(Lucide.CalendarDays, text)
 }
 
@@ -306,37 +306,58 @@ private fun ReserveDialog(onDismiss: () -> Unit, onConfirm: (LocalDate) -> Unit)
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
                 DateButton("До ${date.format(apiDate)}") { picking = true }
-                Muted("Деякі товари Brain бронює лише на поточний день. Фактичну дату покажемо після бронювання.")
+                Muted(RESERVE_HINT)
             }
         })
     if (picking) DateDialog(date, { picking = false }) { date = it; picking = false }
 }
 
+const val RESERVE_HINT = "Деякі товари Brain бронює лише на поточний день. Фактичну дату покажемо після бронювання."
+
+/** Умови відвантаження: ті самі в картці замовлення й під час оформлення кошика. */
+@Stable
+class ShipForm(accounting: Boolean, val time: TimePickerState) {
+    var accounting by mutableStateOf(accounting)
+    var custom by mutableStateOf(false)
+    var date: LocalDate by mutableStateOf(LocalDate.now().plusDays(1))
+    /** null, якщо час визначає Brain. */
+    val at: LocalDateTime? get() = if (custom) date.atTime(time.hour, time.minute) else null
+}
+
 @Composable
-private fun ShipDialog(o: Order, onDismiss: () -> Unit, onConfirm: (String?, Boolean?) -> Unit) {
-    var custom by remember { mutableStateOf(false) }
-    var date by remember { mutableStateOf(LocalDate.now().plusDays(1)) }
+fun rememberShipForm(accounting: Boolean): ShipForm {
     val time = rememberTimePickerState(12, 0, true)
+    return remember { ShipForm(accounting, time) }
+}
+
+@Composable
+fun ColumnScope.ShipFields(f: ShipForm, hint: String) {
     var picking by remember { mutableStateOf(false) }
-    var accounting by remember { mutableStateOf(o.accounting) }
+    SwitchRow("Потрібен бухоблік", f.accounting) { f.accounting = it }
+    SwitchRow("Вказати дату й час", f.custom) { f.custom = it }
+    if (f.custom) {
+        DateButton(f.date.format(apiDate)) { picking = true }
+        TimeInput(f.time)
+    } else Muted(hint)
+    if (picking) DateDialog(f.date, { picking = false }) { f.date = it; picking = false }
+}
+
+@Composable
+private fun ShipDialog(o: Order, onDismiss: () -> Unit, onConfirm: (LocalDateTime?, Boolean?) -> Unit) {
+    val form = rememberShipForm(o.accounting)
     AlertDialog(onDismiss, {
         TextButton({
             onDismiss()
-            onConfirm(if (custom) "${date.format(apiDate)} %02d:%02d".format(time.hour, time.minute) else null,
-                accounting.takeIf { it != o.accounting })
+            onConfirm(form.at, form.accounting.takeIf { it != o.accounting })
         }) { Text("Відвантажити") }
     }, dismissButton = { TextButton(onDismiss) { Text("Скасувати") } },
         title = { Text("Відвантажити № ${o.id}?") },
         text = {
             Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(10.dp)) {
                 Text("${o.quantity} шт. на ${money(o.amount, o.currency)}")
-                SwitchRow("Потрібен бухоблік", accounting) { accounting = it }
-                SwitchRow("Вказати дату й час", custom) { custom = it }
-                if (custom) {
-                    DateButton(date.format(apiDate)) { picking = true }
-                    TimeInput(time)
-                } else Muted(if (o.shippingDate.isBlank()) "Час відвантаження визначить Brain." else "Зараз заплановано: ${o.shippingDate}.")
+                ShipFields(form, if (o.shippingDate.isBlank()) SHIP_HINT else "Зараз заплановано: ${o.shippingDate}.")
             }
         })
-    if (picking) DateDialog(date, { picking = false }) { date = it; picking = false }
 }
+
+const val SHIP_HINT = "Час відвантаження визначить Brain."
