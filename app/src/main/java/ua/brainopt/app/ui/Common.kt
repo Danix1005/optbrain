@@ -16,6 +16,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
+import androidx.compose.ui.semantics.*
 import androidx.compose.ui.text.*
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
@@ -171,7 +172,7 @@ private fun Long.date(): LocalDate = Instant.ofEpochMilli(this).atZone(ZoneOffse
 @Composable
 fun PeriodChips(period: Period, presets: List<Long>, maxDays: Long? = null, onChange: (Period) -> Unit) {
     var picking by remember { mutableStateOf(false) }
-    val preset = presets.firstOrNull { Period.last(it) == period }
+    val preset = presets.firstOrNull { it == period.days && (period.rolling || Period.last(it) == period) }
     Row(Modifier.horizontalScroll(rememberScrollState()).padding(horizontal = 16.dp),
         horizontalArrangement = Arrangement.spacedBy(8.dp)) {
         presets.forEach { d ->
@@ -196,6 +197,11 @@ fun PeriodChips(period: Period, presets: List<Long>, maxDays: Long? = null, onCh
             DateRangePicker(state, Modifier.weight(1f), title = {
                 Text(if (tooLong) "Максимум $maxDays днів" else "Оберіть період", Modifier.padding(24.dp, 16.dp),
                     color = if (tooLong) MaterialTheme.colorScheme.error else Color.Unspecified)
+            }, headline = {
+                // Власний заголовок Material не вміщає двох українських дат і ламає їх посередині.
+                Text("${from?.format(apiDate) ?: "…"} – ${to?.format(apiDate) ?: "…"}",
+                    Modifier.padding(start = 24.dp, bottom = 12.dp).semantics { liveRegion = LiveRegionMode.Polite },
+                    style = MaterialTheme.typography.titleLarge, fontSize = 18.sp)
             })
         }
     }

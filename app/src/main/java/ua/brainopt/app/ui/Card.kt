@@ -4,8 +4,6 @@ package ua.brainopt.app.ui
 
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.*
-import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.horizontalScroll
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.listSaver
@@ -56,10 +54,10 @@ fun CustomerCardView(vm: MainViewModel, type: ReportType, card: CustomerCard, pe
             }
         }
         if (all.isNotEmpty()) item(key = "filters") {
-            Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                CardFilter.entries.filter { it == CardFilter.All || it == filter || counts[it]!! > 0 }.forEach { f ->
-                    Choice(filter == f, "${f.title} ${counts[f]}", f.icon) { filter = f }
-                }
+            val filters = CardFilter.entries.filter { it == CardFilter.All || it == filter || counts[it]!! > 0 }
+            // З головного екрана приходять із готовим фільтром, а його кнопка могла б лишитися за краєм.
+            LazyRow(state = rememberLazyListState(filters.indexOf(filter)), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                items(filters, key = { it.name }) { f -> Choice(filter == f, "${f.title} ${counts[f]}", f.icon) { filter = f } }
             }
         }
         if (all.isNotEmpty() && shown.isEmpty()) item(key = "nothing") { Notice("Таких документів за цей період немає", icon = Lucide.Inbox) }

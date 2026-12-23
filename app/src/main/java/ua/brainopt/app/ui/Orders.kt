@@ -26,8 +26,9 @@ import java.time.format.DateTimeFormatter
 
 @Composable
 fun OrdersTab(vm: MainViewModel, s: OrdersState, shipping: Boolean) {
+    // Доступ до списку можуть відкрити й тоді, коли ця вкладка вже на екрані.
+    LifecycleResumeEffect(s, vm.ordersDenied, vm.siteOn) { vm.renewOrders(s); onPauseOrDispose { } }
     if (vm.ordersDenied && !vm.siteOn) { ReportOrdersTab(vm, s, shipping); return }
-    LaunchedEffect(s) { if (!s.feed.loaded && !s.feed.loading) vm.loadOrders(s, true) }
     val list = rememberLazyListState()
     val scope = rememberCoroutineScope()
     // Список попереднього фільтра прибираємо одразу: інакше без зв'язку він лишався б під новим.

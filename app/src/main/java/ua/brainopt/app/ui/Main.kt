@@ -74,6 +74,7 @@ fun Root(vm: MainViewModel) {
                     vm.stack.isNotEmpty() -> vm.back()
                     vm.tab == Tab.Catalog && vm.shownSearch.isNotEmpty() -> { vm.clearSearch(); vm.runSearch() }
                     vm.tab == Tab.Catalog && vm.path.isNotEmpty() -> vm.categoryUp()
+                    vm.tab == Tab.Orders && (vm.orders.query.isNotEmpty() || vm.orders.byNumber) -> vm.clearOrderSearch()
                     else -> vm.tab = Tab.Home
                 }
             }
@@ -335,6 +336,8 @@ private fun shareXls(context: Context, file: File, onNoApp: () -> Unit) {
 private fun ReportScreen(vm: MainViewModel, type: ReportType, filter: CardFilter) {
     val s = vm.report(type)
     val context = LocalContext.current
+    // Екран могли лишити відкритим ще вчора, а «14 днів» мають закінчуватися сьогодні.
+    LifecycleResumeEffect(type) { s.period = s.period.current(); onPauseOrDispose { } }
     LaunchedEffect(type, vm.siteOn) {
         when {
             // Користувач щойно ввійшов на сайт заради цього звіту.
@@ -343,6 +346,7 @@ private fun ReportScreen(vm: MainViewModel, type: ReportType, filter: CardFilter
         }
     }
     val paper = MaterialTheme.colorScheme.background.toArgb()
+    val zoom = textZoom()
     var asSite by rememberSaveable { mutableStateOf(false) }
     val choice = rememberSaveable(saver = CardChoice.Saver) { CardChoice(filter) }
     SubScreen(type.title, vm::back, bottom = {
@@ -401,7 +405,7 @@ private fun ReportScreen(vm: MainViewModel, type: ReportType, filter: CardFilter
                     },
                     // WebView інколи малює й за своїми межами, поверх кнопок періоду.
                     Modifier.weight(1f).fillMaxWidth().clipToBounds(),
-                    update = { if (it.tag != html) { it.tag = html; it.loadDataWithBaseURL(null, page(html), "text/html", "utf-8", null) } },
+                    update = { it.settings.textZoom = zoom; if (it.tag != html) { it.tag = html; it.loadDataWithBaseURL(null, page(html), "text/html", "utf-8", null) } },
                 )
             }
         }

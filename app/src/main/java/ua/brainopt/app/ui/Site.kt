@@ -19,6 +19,7 @@ import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clipToBounds
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
 import com.composables.icons.lucide.*
@@ -33,6 +34,7 @@ fun SiteScreen(vm: MainViewModel, journal: Boolean) {
     var progress by remember { mutableIntStateOf(0) }
     var error by remember { mutableStateOf(false) }
     var web by remember { mutableStateOf<WebView?>(null) }
+    val zoom = textZoom()
     BackHandler { web?.takeIf { it.canGoBack() }?.goBack() ?: vm.back() }
     DisposableEffect(Unit) { onDispose { if (vm.stack.lastOrNull() !is Screen.Site) vm.siteClosed(journal) } }
     SubScreen(if (journal) "Сайт Brain" else "Вхід на сайт Brain", vm::back) { pad ->
@@ -43,10 +45,14 @@ fun SiteScreen(vm: MainViewModel, journal: Boolean) {
             if (progress < 100) LinearProgressIndicator({ progress / 100f }, Modifier.fillMaxWidth())
             if (error) Notice("Сайт не відкрився", "Перевірте інтернет і спробуйте ще раз.", "Повторити", Lucide.TriangleAlert) { error = false; web?.loadUrl(Site.journal) }
             AndroidView({ context -> siteView(context, vm, journal, { progress = it }, { error = it }).also { web = it; it.loadUrl(Site.journal) } },
-                Modifier.weight(1f).fillMaxWidth().clipToBounds(), onRelease = { web = null; it.destroy() })
+                Modifier.weight(1f).fillMaxWidth().clipToBounds(), onRelease = { web = null; it.destroy() }) { it.settings.textZoom = zoom }
         }
     }
 }
+
+/** WebView бере розмір шрифту телефону лише під час створення, а додаток після зміни шрифту вже не перезапускає екран. */
+@Composable
+fun textZoom() = (LocalConfiguration.current.fontScale * 100).toInt()
 
 @SuppressLint("SetJavaScriptEnabled")
 private fun siteView(

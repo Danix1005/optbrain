@@ -5,6 +5,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.referentialEqualityPolicy
 import androidx.compose.runtime.setValue
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
@@ -46,8 +47,17 @@ sealed interface Screen {
 
 data class Period(val from: LocalDate, val to: LocalDate) {
     val days get() = java.time.temporal.ChronoUnit.DAYS.between(from, to) + 1
-    companion object { fun last(days: Long) = LocalDate.now().let { Period(it.minusDays(days - 1), it) } }
+    /** Вибрано «N днів», а не дати. На рівність не впливає: за ті самі дати й дані ті самі. */
+    var rolling = false; private set
+    /** Додаток може не закриватися кілька днів, а «30 днів» мають закінчуватися сьогодні, а не тоді, коли їх вибрали. */
+    fun current(today: LocalDate = LocalDate.now()) = if (rolling) last(days, today) else this
+    companion object {
+        fun last(days: Long, today: LocalDate = LocalDate.now()) = Period(today.minusDays(days - 1), today).apply { rolling = true }
+    }
 }
+
+/** Звичайний стан не помітив би, що замість вибраних у календарі дат натиснули «30 днів» із тими самими датами. */
+private fun periodState(days: Long) = mutableStateOf(Period.last(days), referentialEqualityPolicy())
 
 /** Список із дозавантаженням. */
 class Feed<T> {
@@ -64,11 +74,14 @@ class Feed<T> {
 
 class OrdersState(kind: OrderKind?) {
     var kind by mutableStateOf(kind)
-    var period by mutableStateOf(Period.last(30))
+    var period by periodState(30)
     var query by mutableStateOf("")
     val feed = Feed<Order>()
     /** Скільки з перших у списку прийшло окремим запитом: на місце в решті сторінок вони не впливають. */
     var quotations = 0
+    var loadedAt = 0L
+    /** За який період список на екрані: якщо оновити не вдалося, він відстає від вибраного. */
+    var shown: Period? = null
     /** Список на екрані знайдено за номером, без огляду на вибрані тип і період. */
     var number by mutableStateOf<String?>(null)
     val byNumber get() = number != null
@@ -108,7 +121,7 @@ class HomeState {
 }
 
 class ReportState(days: Long = 14) {
-    var period by mutableStateOf(Period.last(days))
+    var period by periodState(days)
     /** Показаний звіт узято із сайту Brain, бо через API Brain його не дає. */
     var fromSite by mutableStateOf(false)
     /** Звіт можна взяти лише із сайту, а на сайт треба ввійти. */
@@ -321,8 +334,10 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     fun loadOrders(s: OrdersState, reset: Boolean, recheck: Boolean = false, quiet: Boolean = false) {
         val f = s.feed
         if (reset) f.job?.cancel() else if (f.loading) return
+        if (reset) s.period = s.period.current()
         f.loading = true; f.error = null
         val asked = s.query
+        val wanted = s.period
         var number: String? = null
         f.job = viewModelScope.launch {
             // Під час оновлення старий список лишається на екрані, тож помилку в його кінці не було б видно.
@@ -357,7 +372,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                 }
             }
             if (page != null) {
-                if (reset) { f.items.clear(); f.offset = 0 }
+                if (reset) { f.items.clear(); f.offset = 0; s.loadedAt = System.currentTimeMillis(); s.shown = wanted }
                 f.offset += page.list.size
                 f.total = if (page.list.isEmpty()) f.offset else page.total
                 val have = f.items.mapTo(HashSet()) { it.id }
@@ -368,6 +383,27 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             }
             f.loading = false
         }
+    }
+
+    /**
+     * Екран знову видно. Список міг лишитися від учора чи від ранку, тож нових замовлень у ньому немає.
+     * Лише за віком не оновлюємо довгий список, бо користувач загубив би в ньому місце, і сайт, бо він повільний.
+     */
+    fun renewOrders(s: OrdersState) {
+        val f = s.feed
+        if (ordersDenied && !siteOn) { s.period = s.period.current(); return }
+        if (f.loading) return
+        val typed = orderNumber(s.query).ifEmpty { null }
+        // У полі вже інший номер, якого ще не шукали. А якщо номер стерли, то потрібен звичайний список.
+        if (f.loaded && typed != null && typed != s.number) return
+        val old = System.currentTimeMillis() - s.loadedAt > REPORT_GAP && f.offset - s.quotations <= PAGE && !fromSite
+        if (!f.loaded || old || typed != s.number || s.shown != s.period.current()) loadOrders(s, true, quiet = busy)
+    }
+
+    fun clearOrderSearch() {
+        orders.query = ""
+        // Пошук міг ще не закінчитися: його відповідь лягла б під порожнє поле.
+        if (orders.byNumber || orders.feed.loading) { orders.number = null; orders.feed.reset(); loadOrders(orders, true) }
     }
 
     /** Частину рахунків Brain вважає окремим типом і за type=invoice не віддає, хоч і називає їх так само. Їх небагато, тож беремо всі. */
@@ -1167,6 +1203,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     fun loadReport(type: ReportType, force: Boolean) {
         val s = report(type)
         if (s.loading) return
+        if (force) s.period = s.period.current()
         val p = s.period
         s.loading = true; s.error = null; s.needSite = false
         // Користувач просить свіжий звіт: можливо, доступ до нього вже відкрили.
@@ -1185,7 +1222,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     /** Великий файл Brain готує до трьох хвилин, тому кошик і замовлення тим часом працюють. */
     fun exportXls(type: ReportType, onReady: (File) -> Unit) {
         if (exporting != null) return
-        val p = report(type).period
+        val p = report(type).run { period = period.current(); period }
         exporting = type
         exportJob = viewModelScope.launch {
             try {
