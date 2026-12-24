@@ -18,6 +18,8 @@ class LogisticsReportTest {
         assertEquals("Львів, Головний", o.target)
         assertEquals("Тестовий Покупець +380 (00) 000-00-00", o.client)
         assertEquals(7, o.quantity); assertEquals(2, o.left)
+        // Дата справжня, щойно видано хоч щось: перше замовлення відвантажено частково, а третє ще в броні.
+        assertEquals(listOf("Відвантаження", "Відвантаження", "Готовність", "Відвантаження"), list.map { it.dateLabel })
         assertEquals("Блок живлення 600W \"ATX\", 2x6+2 pin Тестовий товар 1", o.items[0].name)
         assertEquals(ReportItem("U0200003", "Перехідник HDMI M to VGA F Тестовий товар 3", 2, 0, 2,
             listOf(Supply("У дорозі", "Т-1", 2, "21.12.2026 14:00"))), o.items[2])

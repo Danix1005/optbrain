@@ -4,8 +4,10 @@ package ua.brainopt.app.ui
 
 import android.annotation.SuppressLint
 import android.content.ActivityNotFoundException
+import android.content.Context
 import android.content.Intent
 import android.graphics.Bitmap
+import android.net.Uri
 import android.view.ViewGroup
 import android.webkit.RenderProcessGoneDetail
 import android.webkit.WebChromeClient
@@ -50,13 +52,18 @@ fun SiteScreen(vm: MainViewModel, journal: Boolean) {
     }
 }
 
+/** Чужу адресу відкриває інший додаток, наприклад браузер. */
+fun openLink(context: Context, url: Uri, vm: MainViewModel) {
+    try { context.startActivity(Intent(Intent.ACTION_VIEW, url)) } catch (e: ActivityNotFoundException) { vm.message = "Немає додатка, щоб відкрити це посилання" }
+}
+
 /** WebView бере розмір шрифту телефону лише під час створення, а додаток після зміни шрифту вже не перезапускає екран. */
 @Composable
 fun textZoom() = (LocalConfiguration.current.fontScale * 100).toInt()
 
 @SuppressLint("SetJavaScriptEnabled")
 private fun siteView(
-    context: android.content.Context, vm: MainViewModel, journal: Boolean, onProgress: (Int) -> Unit, onError: (Boolean) -> Unit,
+    context: Context, vm: MainViewModel, journal: Boolean, onProgress: (Int) -> Unit, onError: (Boolean) -> Unit,
 ) = WebView(context).apply {
     // Без цього сайт вважає висоту вікна нульовою, і його діалоги не видно.
     layoutParams = ViewGroup.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT)
@@ -78,7 +85,7 @@ private fun siteView(
 
         override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest): Boolean {
             if (!request.isForMainFrame || Site.isOwn(request.url)) return false
-            try { context.startActivity(Intent(Intent.ACTION_VIEW, request.url)) } catch (e: ActivityNotFoundException) { vm.message = "Немає додатка, щоб відкрити це посилання" }
+            openLink(context, request.url, vm)
             return true
         }
         override fun onPageStarted(view: WebView, url: String?, favicon: Bitmap?) = onError(false)
@@ -89,7 +96,7 @@ private fun siteView(
         override fun onPageFinished(view: WebView, url: String?) = shown(view, url)
 
         private fun shown(view: WebView, url: String?) {
-            if (url == null || !Site.isOwn(android.net.Uri.parse(url))) return
+            if (url == null || !Site.isOwn(Uri.parse(url))) return
             if (Site.isLogin(url)) {
                 // Форма входу на сторінці нижче, ніж видно на телефоні.
                 if (!login) view.evaluateJavascript("document.querySelector('input[type=password]')?.scrollIntoView({block:'center'})", null)

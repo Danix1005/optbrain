@@ -23,6 +23,8 @@ data class ReportOrder(
 ) {
     val quantity get() = items.sumOf { it.ordered }
     val left get() = items.sumOf { it.left }
+    /** Поки нічого не видано, дата відвантаження — лише план: див. [Order.dateLabel]. */
+    val dateLabel get() = if (items.any { it.issued > 0 }) "Відвантаження" else "Готовність"
 
     fun matches(query: String) = query.isBlank() || number.contains(query, true) ||
         items.any { it.name.contains(query, true) || it.code.contains(query, true) }

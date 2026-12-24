@@ -1,5 +1,6 @@
 package ua.brainopt.app
 
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.sync.Mutex
@@ -25,6 +26,9 @@ class UnknownOutcomeException : Exception(
     "Відповідь від Brain не надійшла. Дія могла виконатися: перевірте список замовлень, перш ніж повторювати."
 )
 
+/** Користувач вийшов, поки тривав запит: відповідь уже не для того, хто тепер користується додатком. */
+class SignedOutException : Exception("Увійдіть у систему")
+
 data class Credentials(val login: String, val passwordMd5: String)
 
 fun md5(s: String): String =
@@ -44,6 +48,9 @@ class BrainApi(
     private val writes = reads.newBuilder().retryOnConnectionFailure(false)
         .connectionPool(ConnectionPool(0, 1, TimeUnit.SECONDS)).build()
 
+    /** Щоб перевірити, чи виконалася зміна, довго не чекаємо. */
+    private val quickReads = reads.newBuilder().callTimeout(10, TimeUnit.SECONDS).build()
+
     // Brain формує великі звіти довше за хвилину. Обірваний запит він однаково рахує, і наступний можна зробити лише за 5 хвилин.
     private val reports = reads.newBuilder().readTimeout(180, TimeUnit.SECONDS).build()
 
@@ -51,6 +58,8 @@ class BrainApi(
     private val authLock = Mutex()
     private var lastCall = 0L
     @Volatile private var sid: String? = null
+    /** Скільки разів виходили. Запит попереднього користувача не має ні взяти сеанс наступного, ні підмінити його своїм. */
+    @Volatile private var exits = 0
 
     private class Raw(val bytes: ByteArray, val code: Int)
 
@@ -89,11 +98,17 @@ class BrainApi(
     }
 
     suspend fun login(c: Credentials): String {
+        val before = exits
         val url = base.newBuilder().addPathSegment("auth").build()
-        return parse(send(url, mapOf("login" to c.login, "password" to c.passwordMd5))).str("result").also { sid = it }
+        val reply = runCatching { parse(send(url, mapOf("login" to c.login, "password" to c.passwordMd5))).str("result") }
+        // Скасований запит має просто закінчитися, а не продовжити роботу з екраном наступного сеансу.
+        (reply.exceptionOrNull() as? CancellationException)?.let { throw it }
+        // Відмова теж уже нікого не стосується: через неї вийшов би той, хто ввійшов після.
+        if (before != exits) throw SignedOutException()
+        return reply.getOrThrow().also { sid = it }
     }
 
-    fun forgetSession() { sid = null }
+    fun forgetSession() { exits++; sid = null }
 
     suspend fun logout() {
         val s = sid ?: return
@@ -101,8 +116,11 @@ class BrainApi(
         runCatching { send(url("logout", s), emptyMap()) }
     }
 
-    private suspend fun session(stale: String?): String = authLock.withLock {
-        sid?.takeIf { it != stale } ?: login(credentials() ?: throw ApiException(6, "Увійдіть у систему"))
+    /** before: скільки разів уже виходили, коли почався запит. */
+    private suspend fun session(stale: String?, before: Int): String = authLock.withLock {
+        val c = credentials() ?: throw ApiException(6, "Увійдіть у систему")
+        if (before != exits) throw SignedOutException()
+        sid?.takeIf { it != stale } ?: login(c)
     }
 
     private fun url(path: String, sid: String, query: Map<String, String> = emptyMap()) = base.newBuilder()
@@ -110,7 +128,10 @@ class BrainApi(
         .apply { query.forEach { (k, v) -> addQueryParameter(k, v) } }.build()
 
     private suspend fun raw(path: String, query: Map<String, String>, form: Map<String, String>?, client: OkHttpClient? = null): Pair<Raw, JSONObject?> {
-        var s = session(null)
+        val before = exits
+        // Кошик Brain очищує GET-запитом, але це така сама зміна, як і POST.
+        val changes = form != null || path == "clear_cart"
+        var s = session(null, before)
         repeat(2) { attempt ->
             val raw = try {
                 if (client != null) send(url(path, s, query), form, client) else send(url(path, s, query), form)
@@ -118,9 +139,11 @@ class BrainApi(
                 // Якщо з'єднання взагалі не встановилось, запит точно не виконано.
                 val neverSent = e is java.net.UnknownHostException || e is java.net.ConnectException ||
                     e is javax.net.ssl.SSLHandshakeException
-                if (form != null && !neverSent) throw UnknownOutcomeException()
+                if (changes && !neverSent) throw UnknownOutcomeException()
                 throw e
             }
+            // Чи виконано зміну, треба знати й після виходу, а прочитане для попереднього користувача наступному не показуємо.
+            if (!changes && before != exits) throw SignedOutException()
             // Файл звіту приходить не як JSON.
             if (raw.bytes.firstOrNull { it > 32 } != '{'.code.toByte() && raw.code == 200 && raw.bytes.isNotEmpty())
                 return raw to null
@@ -129,14 +152,14 @@ class BrainApi(
             } catch (e: ApiException) {
                 // Помилки сесії 3, 4, 5 приходять до виконання дії, тому після входу повторюємо один раз.
                 if (e.code !in 3..5 || attempt == 1) throw e
-                s = session(stale = s)
+                s = session(stale = s, before)
             }
         }
         error("unreachable")
     }
 
-    private suspend fun get(path: String, query: Map<String, String> = emptyMap()): JSONObject =
-        raw(path, query, null).let { (r, j) -> j ?: parse(r) }
+    private suspend fun get(path: String, query: Map<String, String> = emptyMap(), client: OkHttpClient? = null): JSONObject =
+        raw(path, query, null, client).let { (r, j) -> j ?: parse(r) }
 
     private suspend fun post(path: String, form: Map<String, String> = emptyMap()): JSONObject =
         raw(path, emptyMap(), form).let { (r, j) -> j ?: parse(r) }
@@ -170,7 +193,7 @@ class BrainApi(
 
     // Кошик
 
-    suspend fun cart(): List<CartItem> = get("order").rows().map {
+    suspend fun cart(quick: Boolean = false): List<CartItem> = get("order", client = quickReads.takeIf { quick }).rows().map {
         CartItem(it.str("productID"), it.str("product_code"), it.str("articul"), it.int("quantity"),
             it.dec("price"), it.dec("price_uah"), it.str("comment"))
     }
@@ -200,9 +223,11 @@ class BrainApi(
     suspend fun categories() = get("categories").rows()
         .map { Category(it.str("categoryID"), it.str("parentID"), it.str("realcat"), it.str("name")) }
 
-    suspend fun products(categoryId: String, search: String, limit: Int, offset: Int): ProductPage {
+    /** words: шукати кожне слово окремо. Голий текст Brain шукає цілим рядком, а для слів потрібен JSON. */
+    suspend fun products(categoryId: String, search: String, limit: Int, offset: Int, words: Boolean = false): ProductPage {
         val q = buildMap {
-            if (search.isNotBlank()) put("search", search)
+            if (words) { put("search", JSONObject().put("and", JSONArray(searchWords(search))).toString()); put("lang", "ua") }
+            else if (search.isNotBlank()) put("search", search)
             put("limit", "$limit"); put("offset", "$offset")
         }
         val r = get("products/$categoryId", q).optJSONObject("result") ?: return ProductPage(emptyList(), 0)
@@ -282,8 +307,11 @@ class BrainApi(
     }
 }
 
+/** Слова без розділових знаків по краях: з комою чи лапками Brain їх не знайшов би. */
+fun searchWords(text: String) = text.split(Regex("\\s+")).map { w -> w.trim { !it.isLetterOrDigit() } }.filter(String::isNotEmpty).distinct()
+
 fun Throwable.userText(): String = when (this) {
-    is ApiException, is UnknownOutcomeException, is SiteException, is SiteLoginException -> message.orEmpty()
+    is ApiException, is UnknownOutcomeException, is SignedOutException, is SiteException, is SiteLoginException -> message.orEmpty()
     is java.net.SocketTimeoutException -> "Brain не відповідає. Спробуйте ще раз."
     is IOException -> "Немає зв'язку з Brain. Перевірте інтернет."
     else -> "Помилка: ${message ?: javaClass.simpleName}"

@@ -41,6 +41,15 @@ class CartTest {
         assertEquals(listOf(OwnItem("1", 3, back = true)), OwnCart.matched(own, listOf(row("1", 3)), setOf("1")))
     }
 
+    @Test fun removedItemIsForgottenOnlyWhenItIsGone() {
+        // Користувач прибрав товар 1, а відповідь загубилася. Додаток могли закрити раніше, ніж він перечитає кошик.
+        val own = listOf(OwnItem("1", 2, ask = true, back = true, drop = true), OwnItem("2", 1, ask = true))
+        assertEquals(own, OwnCart.read(OwnCart.write(own)))
+        assertEquals(listOf(own[1]), OwnCart.matched(own, emptyList()))
+        // Товар досі в кошику: застереження, що його повернув додаток, лишається.
+        assertEquals(listOf(OwnItem("1", 2, ask = true, back = true), own[1]), OwnCart.matched(own, listOf(row("1", 2))))
+    }
+
     @Test fun orderedItemsAreRememberedForTwoWeeks() {
         val now = 1_800_000_000_000; val day = 86_400_000L
         val saved = Ordered.write(mapOf("1" to now - day, "2" to now - 15 * day))

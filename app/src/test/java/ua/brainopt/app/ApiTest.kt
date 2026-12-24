@@ -1,7 +1,11 @@
 package ua.brainopt.app
 
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import okhttp3.mockwebserver.MockResponse
 import okhttp3.mockwebserver.MockWebServer
@@ -14,6 +18,7 @@ import org.junit.Before
 import org.junit.Test
 import java.math.BigDecimal
 import java.time.LocalDateTime
+import java.util.concurrent.TimeUnit
 
 class ApiTest {
     private val server = MockWebServer()
@@ -43,6 +48,51 @@ class ApiTest {
         reply("""{"status":1,"reserveddate":"21.12.2026"}""")
         assertEquals("21.12.2026", api.reserve("77", null))
         assertEquals(listOf("/auth", "/order/77/reserve/old", "/auth", "/order/77/reserve/new"), List(4) { path() })
+    }
+
+    /** Перший користувач вийшов, поки Brain ще відповідав на його вхід, а другий уже ввійшов. */
+    @Test fun lateLoginDoesNotReplaceNextUser() = runBlocking {
+        var user: Credentials? = Credentials("first", "1")
+        val shared = BrainApi(server.url("/").toString(), 0) { user }
+        server.enqueue(MockResponse().setBody("""{"status":1,"result":"first"}""").setBodyDelay(600, TimeUnit.MILLISECONDS))
+        reply("""{"status":1,"result":"second"}"""); reply("""{"status":1,"result":[]}""")
+        val late = async(Dispatchers.Default) { runCatching { shared.cart() }.exceptionOrNull() }
+        assertEquals("/auth", path())
+        user = null; shared.forgetSession()
+        Credentials("second", "2").let { shared.login(it); user = it }
+        assertTrue(late.await() is SignedOutException)
+        shared.cart()
+        assertEquals(listOf("/auth", "/order/second"), List(2) { path() }); assertEquals(3, server.requestCount)
+    }
+
+    /** Після виходу прочитане нікому не потрібне, а результат зміни треба знати: замовлення могло створитися. */
+    @Test fun replyAfterSignOut() = runBlocking {
+        fun late(body: String) = server.enqueue(MockResponse().setBody(body).setBodyDelay(400, TimeUnit.MILLISECONDS))
+        reply("""{"status":1,"result":"s"}"""); api.login(Credentials("user", "1")); path()
+        late("""{"status":1,"result":[]}""")
+        val read = async(Dispatchers.Default) { runCatching { api.cart() }.exceptionOrNull() }
+        path(); api.forgetSession()
+        assertTrue(read.await() is SignedOutException)
+        reply("""{"status":1,"result":"s"}"""); api.login(Credentials("user", "1")); path()
+        late("""{"status":1,"reserveddate":"21.12.2026"}""")
+        val change = async(Dispatchers.Default) { api.reserve("77", null) }
+        path(); api.forgetSession()
+        assertEquals("21.12.2026", change.await())
+        // Кошик очищує GET-запит, але це теж зміна.
+        reply("""{"status":1,"result":"s"}"""); api.login(Credentials("user", "1")); path()
+        late("""{"status":1}""")
+        val clear = async(Dispatchers.Default) { runCatching { api.clearCart() }.exceptionOrNull() }
+        assertEquals("/clear_cart/s", path()); api.forgetSession()
+        assertNull(clear.await())
+    }
+
+    /** Скасований запит просто закінчується. Інакше його код пішов би далі й чіпав екран наступного сеансу. */
+    @Test fun cancelledRequestStaysCancelled() = runBlocking {
+        server.enqueue(MockResponse().setBody("""{"status":1,"result":"s"}""").setBodyDelay(400, TimeUnit.MILLISECONDS))
+        var error: Throwable? = null
+        val read = launch(Dispatchers.Default) { try { api.cart() } catch (e: Throwable) { error = e; throw e } }
+        assertEquals("/auth", path()); api.forgetSession(); read.cancelAndJoin()
+        assertTrue("$error", error is CancellationException)
     }
 
     @Test fun missingRightsAreExplainedWithoutRelogin() = test {
@@ -119,6 +169,30 @@ class ApiTest {
         for ((type, status) in listOf("Відвантаження" to "Виконаний", "Рахунок" to "Закрите", "Рахунок" to "Сформований рахунок", "Бронь" to "Закрите"))
             assertEquals("$type $status", "", order(type, status).shippingDate)
         assertEquals("", order("Чернетка", "Нове", "shipingdate" to "01.01.1970 00:00").shippingDate)
+    }
+
+    /** Поки в товарах є термін, дата замовлення — лише оцінка, навіть якщо його вже передано на відвантаження. */
+    @Test fun estimateIsNotCalledShipping() {
+        val noTime = JSONArray("""[{"productID":"1155","quantity":"2","price":"634.50","delivery_time":""}]""")
+        assertEquals("Готовність", order("Чернетка", "Нове").dateLabel); assertEquals("Готовність", order("Відвантаження", "Логістика").dateLabel)
+        assertEquals("Готовність", order("Відвантаження", "Частково відвантажене").dateLabel); assertEquals("Готовність", order("Відвантаження", "Логістика", "items" to JSONArray()).dateLabel)
+        assertEquals("Відвантаження", order("Відвантаження", "Відвантажене").dateLabel)
+        assertEquals("Відвантаження", order("Відвантаження", "Частково відвантажене", "items" to noTime).dateLabel)
+        assertEquals("Готовність", order("Чернетка", "Нове", "items" to noTime).dateLabel)
+        // Дату призначив користувач: терміни товарів інші.
+        assertEquals("Відвантаження", order("Відвантаження", "Логістика", "shipingdate" to "30.12.2026 16:30").dateLabel)
+    }
+
+    @Test fun severalWordsAreSearchedSeparately() = test {
+        reply("""{"status":1,"result":"s"}""")
+        repeat(2) { reply("""{"status":1,"result":{"list":[],"count":0}}""") }
+        api.products("1", "монітор,  \"Samsung\" 27 27", 50, 0, words = true); api.products("1", "NVMe SSD", 50, 50)
+        server.takeRequest()
+        server.takeRequest().requestUrl!!.run {
+            assertEquals("""{"and":["монітор","Samsung","27"]}""", queryParameter("search")); assertEquals("ua", queryParameter("lang"))
+        }
+        server.takeRequest().requestUrl!!.run { assertEquals("NVMe SSD", queryParameter("search")); assertNull(queryParameter("lang")); assertEquals("50", queryParameter("offset")) }
+        assertEquals(listOf("Wi-Fi", "2.5"), searchWords(" «Wi-Fi» / 2.5\" ")); assertEquals(emptyList<String>(), searchWords(" - "))
     }
 
     @Test fun changedOrderNeedsNewConsent() {

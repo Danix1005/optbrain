@@ -269,14 +269,19 @@ if ($SaveOrders) {
 
 $to = (Get-Date).ToString("dd.MM.yyyy"); $from = (Get-Date).AddDays(-30).ToString("dd.MM.yyyy")
 $period = "date_start=$from&date_finish=$to"
+$years = "date_start=$((Get-Date).AddDays(-729).ToString('dd.MM.yyyy'))&date_finish=$to"
+# Два слова окремо, так їх шукає додаток. Записів має бути не більше, ніж за одним словом; якщо стільки, як в усьому каталозі, Brain такого пошуку не розуміє.
+$words = [Uri]::EscapeDataString('{"and":["ssd","kingston"]}')
 $checks = [ordered]@{
     "Замовлення за 30 днів"        = "orders/$sid`?limit=1&$period"
     "Замовлення без фільтрів"      = "orders/$sid"
     "  чернетки"                   = "orders/$sid`?type=new&limit=1&$period"
     "  рахунки"                    = "orders/$sid`?type=invoice&limit=1&$period"
+    "  сформовані рахунки"         = "orders/$sid`?type=quotation&limit=1&$period"
     "  бронь"                      = "orders/$sid`?type=reserved&limit=1&$period"
     "  відвантаження"              = "orders/$sid`?type=ordered&limit=1&$period"
     "  відвантаження, передоплата" = "orders/$sid`?type=prepaid&limit=1&$period"
+    "Замовлення за два роки"       = "orders/$sid`?limit=1&$years"
     "Звіт: картка клієнта"         = "report/client_card/$sid"
     "Звіт: поштові декларації"     = "report/postal_declarations/$sid"
     "Звіт: резерви"                = "report/reserves/$sid"
@@ -285,6 +290,10 @@ $checks = [ordered]@{
     "Звіт: безготівка"             = "report/payments/$sid"
     "Кошик"                        = "order/$sid"
     "Каталог"                      = "categories/$sid"
+    "Товари"                       = "products/1/$sid`?limit=1"
+    "  пошук за словом"            = "products/1/$sid`?limit=1&search=ssd"
+    "  пошук за двома словами"     = "products/1/$sid`?limit=1&lang=ua&search=$words"
+    "  пошук за фразою"            = "products/1/$sid`?limit=1&search=ssd%20kingston"
     "Пункти видачі та доставка"    = "targets/$sid"
     "Адреси доставки"              = "addresses/$sid"
     "Контактні особи"              = "contacts/$sid"

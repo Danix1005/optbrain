@@ -132,7 +132,7 @@ private fun ReportOrderCard(o: ReportOrder, onClick: () -> Unit) = Panel(onClick
         o.number, "${o.created.format(dateTime)} · ${o.quantity} шт.")
     ReportOrderTags(o)
     if (o.left > 0 && o.reservedUntil.isNotBlank()) Muted("Бронь до ${o.reservedUntil}", Modifier.padding(top = 8.dp))
-    if (o.shipping.isNotBlank()) Muted("Відвантаження ${o.shipping}", Modifier.padding(top = 8.dp))
+    if (o.shipping.isNotBlank()) Muted("${o.dateLabel} ${o.shipping}", Modifier.padding(top = 8.dp))
 }
 
 @Composable
@@ -152,7 +152,7 @@ fun ReportOrderScreen(vm: MainViewModel, number: String) {
                 Panel {
                     ReportOrderTags(o); Spacer(Modifier.height(8.dp))
                     Fact("Створено", o.created.format(dateTime))
-                    Fact("Відвантаження", o.shipping)
+                    Fact(o.dateLabel, o.shipping)
                     Fact("Бронь до", o.reservedUntil)
                     Fact("Пункт видачі", o.target)
                     Fact("Клієнт", o.client)
@@ -208,7 +208,7 @@ private fun OrderCard(o: Order, onClick: () -> Unit) = Panel(onClick = onClick) 
     OrderTags(o)
     // Коли бронь закінчується сьогодні чи завтра, про це вже каже позначка.
     if (o.kind == OrderKind.Reserved && !o.closed && o.reservedDate.isNotBlank() && o.soon == null) Muted("Бронь до ${o.reservedDate}", Modifier.padding(top = 8.dp))
-    if (o.shipped && o.shippingDate.isNotBlank()) Muted("Відвантаження ${o.shippingDate}", Modifier.padding(top = 8.dp))
+    if (o.shipped && o.shippingDate.isNotBlank()) Muted("${o.dateLabel} ${o.shippingDate}", Modifier.padding(top = 8.dp))
 }
 
 @Composable
@@ -223,8 +223,8 @@ private fun OrderTags(o: Order) = FlowRow(horizontalArrangement = Arrangement.sp
 private val Order.reservedDay: LocalDate? get() = runCatching { LocalDate.parse(reservedDate.take(10), apiDate) }.getOrNull()
 
 private val Order.soon get() = if (kind != OrderKind.Reserved || closed) null else when (reservedDay) {
-    LocalDate.now() -> "Бронь лише до сьогодні"
-    LocalDate.now().plusDays(1) -> "Бронь до завтра"
+    Kyiv.today() -> "Бронь лише до сьогодні"
+    Kyiv.today().plusDays(1) -> "Бронь до завтра"
     else -> null
 }
 
@@ -281,8 +281,7 @@ private fun OrderBody(vm: MainViewModel, o: Order, onClose: () -> Unit) {
                 Fact("Створено", shortDate(o.added))
                 Fact("Бронь до", o.reservedDate)
                 if (o.reservedQuantity > 0) Fact("У броні", "${o.reservedQuantity} з ${o.quantity} шт.")
-                // До відвантаження Brain дає лише оцінку: коли товар був би готовий, якби відвантажити його зараз.
-                Fact(if (o.shipped) "Відвантаження" else "Готовність", o.shippingDate)
+                Fact(o.dateLabel, o.shippingDate)
                 val (target, address) = vm.place(o)
                 Fact("Доставка", target)
                 Fact("Адреса", address)
@@ -328,7 +327,7 @@ fun DateButton(text: String, onClick: () -> Unit) = OutlinedButton(onClick) {
 private fun ReserveDialog(o: Order, onDismiss: () -> Unit, onConfirm: (LocalDate) -> Unit) {
     val current = o.reservedDay.takeIf { o.kind == OrderKind.Reserved }
     // Пропонуємо дату, пізнішу за наявну: завтрашня скоротила б довгу бронь.
-    var date by remember { mutableStateOf(maxOf(LocalDate.now(), current ?: LocalDate.MIN).plusDays(1)) }
+    var date by remember { mutableStateOf(maxOf(Kyiv.today(), current ?: LocalDate.MIN).plusDays(1)) }
     var picking by remember { mutableStateOf(false) }
     AlertDialog(onDismiss, { TextButton({ onDismiss(); onConfirm(date) }) { Text("Забронювати") } },
         dismissButton = { TextButton(onDismiss) { Text("Скасувати") } },
@@ -351,7 +350,7 @@ const val RESERVE_HINT = "Деякі товари Brain бронює лише н
 class ShipForm(accounting: Boolean, val time: TimePickerState) {
     var accounting by mutableStateOf(accounting)
     var custom by mutableStateOf(false)
-    var date: LocalDate by mutableStateOf(LocalDate.now().plusDays(1))
+    var date: LocalDate by mutableStateOf(Kyiv.today().plusDays(1))
     /** null, якщо час визначає Brain. */
     val at: LocalDateTime? get() = if (custom) date.atTime(time.hour, time.minute) else null
 }

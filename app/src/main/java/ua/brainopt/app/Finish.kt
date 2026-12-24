@@ -1,8 +1,7 @@
 package ua.brainopt.app
 
-import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableStateOf
-import androidx.compose.runtime.setValue
+import org.json.JSONException
+import org.json.JSONObject
 import java.time.LocalDate
 import java.time.LocalDateTime
 import java.time.format.DateTimeFormatter
@@ -47,13 +46,23 @@ sealed class Finish(private val done: String, private val action: String) {
 }
 
 /**
- * Заповнене під час оформлення: лишається, поки замовлення не створено, навіть якщо вийти в кошик чи на сайт.
+ * Заповнене під час оформлення: лишається, поки замовлення не створено, навіть якщо вийти в кошик чи на сайт або Android закриє додаток.
+ * Через добу забуваємо, щоб давній коментар не потрапив в інше замовлення.
  * Дії «Бронь» і «Відвантаження» тут немає навмисно: щоразу починаємо з чернетки.
  */
-class CheckoutForm(store: Store) {
-    var currency by mutableStateOf(store.get("currency") ?: "UAH")
-    var target by mutableStateOf(store.get("target"))
-    var address by mutableStateOf(store.get("address"))
-    var contact by mutableStateOf(store.get("contact"))
-    var comment by mutableStateOf("")
+data class CheckoutForm(
+    val currency: String = "UAH", val target: String? = null, val address: String? = null, val contact: String? = null, val comment: String = "",
+) {
+    fun write(now: Long): String = JSONObject().put("at", now).put("currency", currency).put("target", target).put("address", address)
+        .put("contact", contact).put("comment", comment).toString()
+
+    companion object {
+        private const val KEEP = 86_400_000L
+
+        fun read(text: String?, now: Long): CheckoutForm? = try {
+            JSONObject(text ?: "{}").takeIf { now - it.optLong("at") in 0 until KEEP }?.run {
+                CheckoutForm(str("currency").ifEmpty { "UAH" }, str("target").ifEmpty { null }, str("address").ifEmpty { null }, str("contact").ifEmpty { null }, str("comment"))
+            }
+        } catch (e: JSONException) { null }
+    }
 }

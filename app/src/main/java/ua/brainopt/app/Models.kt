@@ -3,10 +3,19 @@ package ua.brainopt.app
 import org.json.JSONArray
 import org.json.JSONObject
 import java.math.BigDecimal
+import java.time.LocalDate
 import java.time.LocalDateTime
+import java.time.ZoneId
 import java.math.RoundingMode
 import java.text.DecimalFormat
 import java.text.DecimalFormatSymbols
+
+/** Дати й час у Brain київські. Телефон може бути в іншому часовому поясі, і за його «сьогодні» нових замовлень не було б видно. */
+object Kyiv {
+    private val zone = ZoneId.of("Europe/Kiev") // нову назву Europe/Kyiv знають не всі телефони
+    fun today(): LocalDate = LocalDate.now(zone)
+    fun now(): LocalDateTime = LocalDateTime.now(zone)
+}
 
 // API віддає числа то рядками, то числами, тому все читаємо через ці помічники.
 fun JSONObject.str(key: String): String = if (isNull(key)) "" else opt(key)?.toString().orEmpty()
@@ -72,6 +81,13 @@ data class Order(
     val shipped get() = kind == OrderKind.Shipped || kind == OrderKind.Prepaid
     /** Чи можна ще забронювати, відвантажити або закрити через API. */
     val open get() = !site && !closed && !finishedStatus(status) && !shipped
+    /**
+     * Що означає shippingDate. Здебільшого це лише оцінка Brain: коли все було б готове, якби відвантажити зараз. Тоді вона дорівнює терміну
+     * котрогось із товарів. Коли товар поїхав, термінів уже немає, а дату, яку призначив користувач, терміни не повторюють: в обох випадках
+     * дата справжня. Сайт пише терміни іншими словами, тож там дивимося лише, чи вони є.
+     */
+    val dateLabel get() = if (shipped && (status.equals("Відвантажене", true) || items.isNotEmpty() &&
+            items.none { if (site) it.deliveryTime.isNotBlank() else it.deliveryTime == shippingDate })) "Відвантаження" else "Готовність"
 
     /** Чи це те саме замовлення, що його бачив користувач, коли погоджувався на дію. */
     fun same(o: Order) = kind == o.kind && open == o.open && accounting == o.accounting && currency == o.currency && targetId == o.targetId && addressId == o.addressId &&

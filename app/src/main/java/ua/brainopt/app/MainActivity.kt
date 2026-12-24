@@ -25,7 +25,19 @@ class MainActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        // Android запустив другу копію поверх першої. Так буває після «Відкрити» у вікні встановлення, якщо згорнути додаток, коли зверху
+        // ще відкрито чужий екран. У другої копії був би свій кошик у пам'яті, тож лишаємо першу. Самого чужого екрана під нами замало:
+        // оновлення закриває першу копію, а його лишає, і тоді ця копія єдина.
+        if (first?.let { it.taskId == taskId && !it.isFinishing } == true) { finish(); return }
+        first = this
         enableEdgeToEdge(SystemBarStyle.dark(Color.TRANSPARENT), SystemBarStyle.dark(Color.TRANSPARENT))
         setContent { AppTheme { Root(viewModel()) } }
     }
+
+    override fun onDestroy() {
+        if (first === this) first = null
+        super.onDestroy()
+    }
+
+    private companion object { var first: MainActivity? = null }
 }

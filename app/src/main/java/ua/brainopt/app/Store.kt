@@ -19,31 +19,47 @@ class Store(private val context: Context) {
     private val names = context.getSharedPreferences("products", Context.MODE_PRIVATE)
     val reportsDir: File get() = File(context.cacheDir, "reports").apply { mkdirs() }
 
-    private fun key(): SecretKey {
-        val ks = KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
-        (ks.getKey(ALIAS, null) as? SecretKey)?.let { return it }
-        return KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, "AndroidKeyStore").apply {
-            init(
-                KeyGenParameterSpec.Builder(ALIAS, KeyProperties.PURPOSE_ENCRYPT or KeyProperties.PURPOSE_DECRYPT)
-                    .setBlockModes(KeyProperties.BLOCK_MODE_GCM)
-                    .setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE).build()
-            )
-        }.generateKey()
+    private fun savedKey() = KeyStore.getInstance("AndroidKeyStore").apply { load(null) }.getKey(ALIAS, null) as? SecretKey
+
+    /** Замінює попередній ключ: зашифроване ним уже не прочитати. */
+    private fun newKey(): SecretKey = KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, "AndroidKeyStore").apply {
+        init(
+            KeyGenParameterSpec.Builder(ALIAS, KeyProperties.PURPOSE_ENCRYPT or KeyProperties.PURPOSE_DECRYPT)
+                .setBlockModes(KeyProperties.BLOCK_MODE_GCM)
+                .setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE).build()
+        )
+    }.generateKey()
+
+    /** Повертає false, якщо зберегти не вдалося: тоді після перезапуску доведеться ввійти ще раз. */
+    fun saveCredentials(c: Credentials): Boolean {
+        fun encrypted(key: SecretKey): String {
+            val cipher = Cipher.getInstance("AES/GCM/NoPadding").apply { init(Cipher.ENCRYPT_MODE, key) }
+            val body = cipher.doFinal(JSONObject().put("l", c.login).put("p", c.passwordMd5).toString().toByteArray())
+            return Base64.encodeToString(cipher.iv + body, Base64.NO_WRAP)
+        }
+        // Зіпсований ключ сам не відновиться, і без нового увійти не вдалося б, доки не стерти дані додатка.
+        val blob = runCatching { encrypted(savedKey() ?: newKey()) }.recoverCatching { encrypted(newKey()) }.getOrNull()
+        prefs.edit().putString("cred", blob).apply()
+        return blob != null
     }
 
-    fun saveCredentials(c: Credentials) {
-        val cipher = Cipher.getInstance("AES/GCM/NoPadding").apply { init(Cipher.ENCRYPT_MODE, key()) }
-        val body = cipher.doFinal(JSONObject().put("l", c.login).put("p", c.passwordMd5).toString().toByteArray())
-        prefs.edit().putString("cred", Base64.encodeToString(cipher.iv + body, Base64.NO_WRAP)).apply()
+    /** Вхід збережено, хоч прочитати його може й не вдатися. */
+    val hasCredentials get() = prefs.contains("cred")
+
+    /** Сховище ключів Android інколи збоїть на мить, тому пробуємо двічі. */
+    fun credentials(): Credentials? {
+        val blob = prefs.getString("cred", null) ?: return null
+        return runCatching { decrypted(blob) }.recoverCatching { Thread.sleep(200); decrypted(blob) }.getOrNull()
     }
 
-    fun credentials(): Credentials? = runCatching {
-        val blob = Base64.decode(prefs.getString("cred", null) ?: return null, Base64.NO_WRAP)
+    private fun decrypted(text: String): Credentials {
+        val blob = Base64.decode(text, Base64.NO_WRAP)
+        // Нового ключа тут не створюємо: він замінив би наявний, якого сховище не віддало лише на мить.
         val cipher = Cipher.getInstance("AES/GCM/NoPadding")
-            .apply { init(Cipher.DECRYPT_MODE, key(), GCMParameterSpec(128, blob, 0, 12)) }
+            .apply { init(Cipher.DECRYPT_MODE, savedKey() ?: error("Ключа немає"), GCMParameterSpec(128, blob, 0, 12)) }
         val o = JSONObject(String(cipher.doFinal(blob, 12, blob.size - 12)))
-        Credentials(o.getString("l"), o.getString("p"))
-    }.getOrNull()
+        return Credentials(o.getString("l"), o.getString("p"))
+    }
 
     fun get(key: String): String? = prefs.getString(key, null)
     fun put(key: String, value: String?) = prefs.edit().putString(key, value).apply()
@@ -61,8 +77,9 @@ class Store(private val context: Context) {
         }.apply()
     }
 
-    fun wipe() {
-        prefs.edit().clear().apply()
+    /** keep: які записи лишити. */
+    fun wipe(keep: Set<String> = emptySet()) {
+        prefs.edit().apply { (prefs.all.keys - keep).forEach(::remove) }.apply()
         names.edit().clear().apply()
         reportsDir.deleteRecursively()
     }

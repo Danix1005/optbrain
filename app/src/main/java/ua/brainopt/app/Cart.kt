@@ -16,17 +16,23 @@ import org.json.JSONObject
  *
  * back: товар зникав, і додаток його повернув, а користувач цього ще не підтвердив. Товар міг зникнути й тому, що його вже
  * замовили на сайті чи з іншого телефона, тож без попередження його замовили б удруге.
+ *
+ * drop: користувач прибрав товар або сказав його забути, а кошика ми відтоді не бачили. Якщо товару там немає, забуваємо його
+ * мовчки. Якщо є, він лишається нашим з усіма позначками.
  */
-data class OwnItem(val id: String, val quantity: Int, val comment: String = "", val ask: Boolean = false, val back: Boolean = false)
+data class OwnItem(val id: String, val quantity: Int, val comment: String = "", val ask: Boolean = false, val back: Boolean = false,
+    val drop: Boolean = false)
 
 object OwnCart {
     fun read(text: String?): List<OwnItem> = try {
-        JSONArray(text ?: "[]").objects().map { OwnItem(it.str("id"), it.int("n"), it.str("c"), it.flag("ask"), it.flag("back")) }
+        JSONArray(text ?: "[]").objects().map { OwnItem(it.str("id"), it.int("n"), it.str("c"), it.flag("ask"), it.flag("back"), it.flag("drop")) }
             .filter { it.id.isNotEmpty() && it.quantity > 0 }
     } catch (e: JSONException) { emptyList() }
 
     fun write(items: List<OwnItem>): String =
-        JSONArray(items.map { JSONObject().put("id", it.id).put("n", it.quantity).put("c", it.comment).put("ask", it.ask).put("back", it.back) }).toString()
+        JSONArray(items.map {
+            JSONObject().put("id", it.id).put("n", it.quantity).put("c", it.comment).put("ask", it.ask).put("back", it.back).put("drop", it.drop)
+        }).toString()
 
     /**
      * Що з нашого лишається нашим, коли в кошику Brain лежить cart. Інша кількість означає, що товар туди записав сайт.
@@ -34,7 +40,7 @@ object OwnCart {
      * чи виконав Brain нашу зміну, тож нашою вважаємо будь-яку кількість.
      */
     fun matched(own: List<OwnItem>, cart: List<CartItem>, written: Set<String> = emptySet()): List<OwnItem> = own.mapNotNull { o ->
-        val row = cart.firstOrNull { it.productId == o.id } ?: return@mapNotNull o
+        val row = cart.firstOrNull { it.productId == o.id } ?: return@mapNotNull o.takeIf { !it.drop }
         if (row.quantity == o.quantity || o.ask || o.id in written) OwnItem(o.id, row.quantity, row.comment, o.ask && o.id !in written, o.back) else null
     }
 
@@ -73,5 +79,5 @@ object Ordered {
 }
 
 /** Чи точно Brain не виконав запит на зміну: він прямо відмовив або запит до нього не дійшов. Код 45 — збій на самому сервері Brain. */
-fun Throwable.surelyNotDone() = this is ApiException && code > 0 && code != 45 || this is java.net.UnknownHostException ||
-    this is java.net.ConnectException || this is javax.net.ssl.SSLHandshakeException
+fun Throwable.surelyNotDone() = this is ApiException && code > 0 && code != 45 || this is SignedOutException ||
+    this is java.net.UnknownHostException || this is java.net.ConnectException || this is javax.net.ssl.SSLHandshakeException

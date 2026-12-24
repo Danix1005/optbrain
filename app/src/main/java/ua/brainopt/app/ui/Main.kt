@@ -7,7 +7,10 @@ import android.content.ClipData
 import android.content.Context
 import android.content.Intent
 import android.os.Build
+import android.webkit.RenderProcessGoneDetail
+import android.webkit.WebResourceRequest
 import android.webkit.WebView
+import android.webkit.WebViewClient
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.*
 import androidx.compose.foundation.layout.*
@@ -62,6 +65,15 @@ fun Root(vm: MainViewModel) {
         }
     }
     LifecycleResumeEffect(Unit) { vm.checkUpdatesAgain(); onPauseOrDispose { } }
+    val context = LocalContext.current
+    // Brain готує файл до трьох хвилин, а з фону Android вікна не відкриває. Тому чекаємо, доки користувач повернеться.
+    vm.readyFile?.let { file ->
+        LifecycleResumeEffect(file) {
+            vm.readyFile = null
+            shareXls(context, file) { vm.message = "На телефоні немає додатка для Excel-файлів" }
+            onPauseOrDispose { }
+        }
+    }
     vm.notice?.let {
         // Дотик повз вікно його не закриває: воно з'являється саме, і попередження можна було б не помітити.
         AlertDialog({}, { TextButton(vm::noticeRead) { Text("Зрозуміло") } }, icon = { Icon(Lucide.TriangleAlert, null, tint = MaterialTheme.colorScheme.tertiary) },
@@ -244,7 +256,7 @@ private fun IconHeading(icon: ImageVector, text: String) = Row(verticalAlignment
 }
 
 @Composable
-private fun UpdateBanner(version: String, onOpen: () -> Unit, onHide: () -> Unit) = Surface(color = MaterialTheme.colorScheme.primaryContainer) {
+private fun UpdateBanner(version: String, onOpen: () -> Unit, onHide: () -> Unit) = Surface(Modifier.padding(bottom = 8.dp), color = MaterialTheme.colorScheme.primaryContainer) {
     Row(Modifier.fillMaxWidth().padding(start = 16.dp, end = 4.dp), verticalAlignment = Alignment.CenterVertically) {
         Icon(Lucide.CloudDownload, null, Modifier.size(20.dp))
         Text("Доступна версія $version", Modifier.weight(1f).padding(horizontal = 10.dp), style = MaterialTheme.typography.bodyMedium)
@@ -348,24 +360,27 @@ private fun ReportScreen(vm: MainViewModel, type: ReportType, filter: CardFilter
     val paper = MaterialTheme.colorScheme.background.toArgb()
     val zoom = textZoom()
     var asSite by rememberSaveable { mutableStateOf(false) }
+    /** Вікно перегляду закрилося. Самі його знову не відкриваємо: той самий звіт міг би закрити його ще раз. */
+    var broken by remember(s.html, s.loadedAt) { mutableStateOf(false) }
     val choice = rememberSaveable(saver = CardChoice.Saver) { CardChoice(filter) }
     SubScreen(type.title, vm::back, bottom = {
         BottomActions {
             OutlinedButton({ vm.loadReport(type, true) }, Modifier.weight(1f), enabled = !s.loading) {
                 if (s.html == null) ActionLabel(Lucide.Eye, "Показати") else ActionLabel(Lucide.RefreshCw, "Оновити")
             }
-            Button({ vm.exportXls(type) { f -> shareXls(context, f) { vm.message = "На телефоні немає додатка для Excel-файлів" } } },
-                Modifier.weight(1f), enabled = vm.exporting == null && !s.loading) { ActionLabel(Lucide.FileSpreadsheet, "Excel") }
+            Button({ vm.exportXls(type) }, Modifier.weight(1f), enabled = vm.exporting == null && !s.loading) { ActionLabel(Lucide.FileSpreadsheet, "Excel") }
         }
     }) { pad ->
         Column(Modifier.padding(pad).fillMaxSize(), verticalArrangement = Arrangement.spacedBy(6.dp)) {
             PeriodChips(s.period, listOf(1, 7, 14, 30, 90), 92) { if (!s.loading && vm.exporting != type) { s.period = it; vm.openSaved(type) } }
             if (s.loading || vm.exporting == type) LinearProgressIndicator(Modifier.fillMaxWidth())
-            if (s.needSite) Notice("Цей звіт Brain дає лише на сайті",
+            if (vm.exporting == type) Muted("Великий файл Brain готує до трьох хвилин. Не згортайте додаток надовго: Android може обірвати завантаження.",
+                Modifier.padding(horizontal = 16.dp))
+            if (s.needSite) ReportNotice("Цей звіт Brain дає лише на сайті",
                 "Увійдіть на сайт Brain у вікні додатка, і звіти, яких немає в API, додаток братиме звідти, лише для перегляду.",
                 "Увійти на сайт", Lucide.Globe) { vm.open(Screen.Site(journal = false)) }
             else s.error?.let { Text(it, Modifier.padding(horizontal = 16.dp), color = MaterialTheme.colorScheme.error) }
-            if (s.html == null && !s.loading && vm.exporting != type && s.error == null) Notice("Оберіть період",
+            if (s.html == null && !s.loading && vm.exporting != type && s.error == null) ReportNotice("Оберіть період",
                 "Brain видає один тип звіту раз на 5 хвилин, тому одразу вирішіть: переглянути тут чи отримати файл Excel.", icon = Lucide.CalendarRange)
             val html = s.html
             val shown = s.shown
@@ -388,29 +403,46 @@ private fun ReportScreen(vm: MainViewModel, type: ReportType, filter: CardFilter
                 val customer = card?.second
                 if (type.card && html.isNotBlank() && card == null) Loading()
                 else if (customer != null && !asSite) CustomerCardView(vm, type, customer, shown, choice, Modifier.weight(1f).fillMaxWidth())
-                else if (html.isBlank()) Notice("За цей період даних немає", icon = Lucide.Inbox) else AndroidView(
-                    { ctx ->
-                        WebView(ctx).apply {
-                            settings.javaScriptEnabled = false
-                            settings.blockNetworkLoads = true
-                            settings.allowFileAccess = false
-                            settings.allowContentAccess = false
-                            settings.useWideViewPort = true
-                            settings.loadWithOverviewMode = true
-                            settings.builtInZoomControls = true
-                            settings.displayZoomControls = false
-                            // Android 13+ сам затемнює звіт, на старіших він лишається білим аркушем.
-                            if (Build.VERSION.SDK_INT >= 33) { settings.isAlgorithmicDarkeningAllowed = true; setBackgroundColor(paper) }
-                        }
-                    },
-                    // WebView інколи малює й за своїми межами, поверх кнопок періоду.
-                    Modifier.weight(1f).fillMaxWidth().clipToBounds(),
-                    update = { it.settings.textZoom = zoom; if (it.tag != html) { it.tag = html; it.loadDataWithBaseURL(null, page(html), "text/html", "utf-8", null) } },
-                )
+                else if (html.isBlank()) ReportNotice("За цей період даних немає", icon = Lucide.Inbox)
+                else if (broken) ReportNotice("Вікно звіту закрилося", "Android закриває його, коли бракує пам'яті. Спробуйте ще раз або виберіть коротший період.",
+                    "Показати ще раз", Lucide.TriangleAlert) { broken = false }
+                // Новий звіт — нове вікно: старе могло закритися, поки додаток був згорнутий, а в закрите вже нічого не завантажиш.
+                else key(html, s.loadedAt) {
+                    AndroidView(
+                        { ctx ->
+                            WebView(ctx).apply {
+                                webViewClient = object : WebViewClient() {
+                                    override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest): Boolean { openLink(context, request.url, vm); return true }
+                                    // Без цього разом із вікном звіту Android закрив би весь додаток.
+                                    override fun onRenderProcessGone(view: WebView, detail: RenderProcessGoneDetail): Boolean { broken = true; return true }
+                                }
+                                settings.javaScriptEnabled = false
+                                settings.blockNetworkLoads = true
+                                settings.allowFileAccess = false
+                                settings.allowContentAccess = false
+                                settings.useWideViewPort = true
+                                settings.loadWithOverviewMode = true
+                                settings.builtInZoomControls = true
+                                settings.displayZoomControls = false
+                                // Android 13+ сам затемнює звіт, на старіших він лишається білим аркушем.
+                                if (Build.VERSION.SDK_INT >= 33) { settings.isAlgorithmicDarkeningAllowed = true; setBackgroundColor(paper) }
+                                settings.textZoom = zoom
+                                loadDataWithBaseURL(null, page(html), "text/html", "utf-8", null)
+                            }
+                        },
+                        // WebView інколи малює й за своїми межами, поверх кнопок періоду.
+                        Modifier.weight(1f).fillMaxWidth().clipToBounds(), onRelease = { it.destroy() }, update = { it.settings.textZoom = zoom },
+                    )
+                }
             }
         }
     }
 }
+
+/** Повідомлення на місці звіту. Коли телефон лежить горизонтально, усе не вміщується, тож його можна прокрутити. */
+@Composable
+private fun ColumnScope.ReportNotice(title: String, text: String = "", action: String? = null, icon: ImageVector, onAction: () -> Unit = {}) =
+    Column(Modifier.weight(1f).verticalScroll(rememberScrollState())) { Notice(title, text, action, icon, onAction) }
 
 /** Звіт із власними стилями Brain показуємо як є, лише вміщуємо в ширину екрана: наші стилі ламали б його розмітку. */
 private fun page(body: String) = if (Regex("(?i)<style").containsMatchIn(body)) """<meta name="viewport" content="width=800,minimum-scale=0.2">$body"""

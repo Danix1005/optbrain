@@ -50,9 +50,9 @@ data class Period(val from: LocalDate, val to: LocalDate) {
     /** Вибрано «N днів», а не дати. На рівність не впливає: за ті самі дати й дані ті самі. */
     var rolling = false; private set
     /** Додаток може не закриватися кілька днів, а «30 днів» мають закінчуватися сьогодні, а не тоді, коли їх вибрали. */
-    fun current(today: LocalDate = LocalDate.now()) = if (rolling) last(days, today) else this
+    fun current(today: LocalDate = Kyiv.today()) = if (rolling) last(days, today) else this
     companion object {
-        fun last(days: Long, today: LocalDate = LocalDate.now()) = Period(today.minusDays(days - 1), today).apply { rolling = true }
+        fun last(days: Long, today: LocalDate = Kyiv.today()) = Period(today.minusDays(days - 1), today).apply { rolling = true }
     }
 }
 
@@ -140,9 +140,12 @@ class Directories(
 
 class MainViewModel(app: Application) : AndroidViewModel(app) {
     val store = Store(app)
-    private val api = BrainApi(BuildConfig.API_URL) { store.credentials() }
+    /** Читаємо один раз: збій сховища ключів посеред роботи виглядав би як неправильний пароль. */
+    private var credentials = store.credentials()
+    private val api = BrainApi(BuildConfig.API_URL) { credentials }
 
-    var login by mutableStateOf(store.credentials()?.login); private set
+    var login by mutableStateOf(credentials?.login); private set
+    var loginError by mutableStateOf<String?>(null)
     var tab by mutableStateOf(Tab.Home)
     val stack = mutableStateListOf<Screen>()
     var message by mutableStateOf<String?>(null)
@@ -180,8 +183,11 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     /** Товари, які додаток сам повернув у кошик і про які користувач ще не сказав, чи вони потрібні. */
     val returned get() = own.filter { o -> o.back && cart.any { it.productId == o.id } }
     private var ordered by mutableStateOf(Ordered.read(store.get("ordered"), System.currentTimeMillis()))
-    /** Уже замовлене з додатка, що знову з'явилося в кошику без нас або лишилося там, коли відповідь загубилася: див. [Ordered]. */
-    val repeated get() = cart.filter { row -> row.productId in ordered && own.none { it.id == row.productId && !it.ask } }
+    /**
+     * Уже замовлене з додатка, що знову з'явилося в кошику без нас або лишилося там, коли відповідь загубилася: див. [Ordered].
+     * Позначку знімає лише сам користувач: додає товар, повертає його або каже залишити. Змінити кількість для цього замало.
+     */
+    val repeated get() = cart.filter { it.productId in ordered }
     /**
      * Не наші товари, що були в кошику, коли відкрили вікно сайту. У цього вікна свій список, тож його сторінка їх затирає.
      * Самі їх не повертаємо, бо ними керує сайт в іншому браузері, але користувачеві про них кажемо.
@@ -193,7 +199,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     private val cartLock = Mutex()
     /** Кошик, який користувач бачив, коли перейшов до оформлення. Лише його й замовляємо. */
     var agreed by mutableStateOf<List<CartItem>>(emptyList()); private set
-    var form by mutableStateOf(CheckoutForm(store)); private set
+    var form by mutableStateOf(savedForm()); private set
 
     var categories by mutableStateOf<List<Category>>(emptyList())
     var categoriesError by mutableStateOf<String?>(null)
@@ -207,6 +213,9 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
 
     var dirs by mutableStateOf<Directories?>(null)
     var dirsError by mutableStateOf<String?>(null)
+    var dirsLoading by mutableStateOf(false); private set
+    private var dirsAt = 0L
+    private var dirsJob: Job? = null
     var currencies by mutableStateOf<List<Currency>>(emptyList())
     val reports = mutableStateMapOf<ReportType, ReportState>()
     /** Звіти, на які API відповіло помилкою 34: до кінця сеансу беремо їх одразу із сайту. */
@@ -216,6 +225,10 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     /** Звіт, файл Excel якого зараз завантажується. */
     var exporting by mutableStateOf<ReportType?>(null); private set
     private var exportJob: Job? = null
+    /** Скасоване завантаження ще чекає на відповідь Brain і не має зачепити наступного. */
+    private var exportNumber = 0
+    /** Готовий файл Excel, який ще треба запропонувати користувачеві: з фону Android вікна не відкриває. */
+    var readyFile by mutableStateOf<File?>(null)
 
     private val updater = Updater(app)
     var update by mutableStateOf<Release?>(null); private set
@@ -232,7 +245,11 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
 
     init {
         checkUpdates(manual = false)
-        if (login != null) notice = store.get("unfinished") else store.put("unfinished", null)
+        val user = login
+        if (user != null) { store.put("cartUser", owner(user)); notice = store.get("unfinished") }
+        else if (store.hasCredentials) loginError = "Телефон не зміг прочитати збережений вхід. ${again()}"
+        // Попросили ввійти ще раз, а тоді додаток закрили: підказку про логін треба показати знову.
+        else if (unfinished) loginError = again()
         // Версії до 1.3 не вміли прочитати відповідь Brain і зберігали замість звіту порожній файл.
         // Головний екран щодня зберігає картку клієнта, тому старі звіти прибираємо.
         val old = System.currentTimeMillis() - 60 * 86_400_000L
@@ -243,10 +260,12 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         block()
     } catch (e: CancellationException) {
         throw e
+    } catch (e: SignedOutException) {
+        null
     } catch (e: Exception) {
         // 6 і 58 — неправильні дані входу, 7 — користувача заблоковано.
         if (e is ApiException && e.code in setOf(6, 7, 58) && login != null) {
-            signedOut("Brain не прийняв збережений пароль. Увійдіть ще раз.")
+            signedOut(if (e.code == 7) "Brain заблокував цього користувача. Зверніться до менеджера." else "Brain не прийняв збережений пароль. ${again()}")
         } else onError(e.userText())
         null
     }
@@ -276,7 +295,14 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
 
     // Вхід
 
-    var loginError by mutableStateOf<String?>(null)
+    /** Чиї кошик, попередження й заповнене замовлення лежать на телефоні. */
+    private fun owner(login: String) = md5(login.lowercase())
+
+    /** Є що втратити, і відомо, чиє воно: інший логін його стирає. */
+    private val unfinished get() = store.get("cartUser") != null && (store.get("unfinished") != null ||
+        OwnCart.read(store.get("cart")).isNotEmpty() || CheckoutForm.read(store.get("form"), System.currentTimeMillis()) != null)
+
+    private fun again() = if (unfinished) "Увійдіть ще раз з тим самим логіном, інакше додаток забуде незавершене замовлення." else "Увійдіть ще раз."
 
     fun signIn(user: String, password: String) {
         if (busy) return
@@ -286,14 +312,16 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                 attempt({ loginError = it }) {
                     val c = Credentials(user.trim(), md5(password))
                     api.login(c)
-                    withContext(Dispatchers.IO) { store.saveCredentials(c) }
-                    // Кошик лишається тільки тому, кого Brain попросив увійти ще раз, наприклад після зміни пароля.
-                    // В інших випадках тут могли лишитися товари попереднього користувача.
-                    val same = store.get("cartUser") == md5(c.login)
-                    own = if (same) OwnCart.read(store.get("cart")) else emptyList()
-                    ordered = if (same) Ordered.read(store.get("ordered"), System.currentTimeMillis()) else emptyMap()
-                    store.put("cart", OwnCart.write(own)); store.put("ordered", Ordered.write(ordered)); store.put("cartUser", null)
-                    login = c.login
+                    // Незакінчене лишається тільки тому самому користувачеві: він входить ще раз, бо змінив пароль або телефон не прочитав
+                    // збережений вхід. Для іншого все, що тут лежить, чуже, і вхід на сайт теж. Версії до 1.11 записували логін як є.
+                    if (store.get("cartUser") !in setOf(owner(c.login), md5(c.login))) { siteSignOut(); store.wipe() }
+                    val saved = withContext(Dispatchers.IO) { store.saveCredentials(c) }
+                    store.put("cartUser", owner(c.login))
+                    forgetScreens()
+                    own = OwnCart.read(store.get("cart")); ordered = Ordered.read(store.get("ordered"), System.currentTimeMillis())
+                    form = savedForm(); notice = store.get("unfinished")
+                    credentials = c; login = c.login
+                    if (!saved) message = "Телефон не зміг зберегти вхід. Після перезапуску додатка доведеться ввійти ще раз."
                 }
             } finally { busy = false }
         }
@@ -305,21 +333,27 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     private fun signedOut(reason: String?) {
-        api.forgetSession(); exportJob?.cancel()
-        val user = login
-        store.wipe()
-        if (reason != null && user != null) {
-            store.put("cart", OwnCart.write(own)); store.put("ordered", Ordered.write(ordered)); store.put("cartUser", md5(user))
-        }
+        api.forgetSession()
+        // Кого просимо ввійти ще раз, той не має втратити кошик, попередження про замовлення й заповнене оформлення.
+        store.wipe(if (reason == null) emptySet() else UNFINISHED)
         site.stop(); Site.signOut(); siteOn = false
-        login = null; loginError = reason
+        credentials = null; login = null; loginError = reason
+        // Зміна кошика могла ще тривати. Записавши результат поверх порожнього, вона стерла б те, що щойно лишили на телефоні.
+        if (reason == null) { notice = null; own = emptyList(); ordered = emptyMap() }
+        forgetScreens(); form = savedForm()
+    }
+
+    /** Усе, що бачив попередній користувач. Під час входу теж: відповідь на його останній запит могла прийти вже після виходу. */
+    private fun forgetScreens() {
         show(Tab.Home); home.reset()
         listOf(orders, shipments).forEach { it.feed.reset(); it.query = "" }
         logistics.reset(); ordersDenied = false
-        products.reset(); known.clear(); names.clear(); details.clear(); reports.clear(); deniedReports.clear(); reportAt.clear(); notice = null; downloads.clear(); path.clear()
-        agreed = emptyList(); form = CheckoutForm(store)
-        cart.clear(); cartLoaded = false; own = emptyList(); ordered = emptyMap(); others = emptyList(); cartMissing.clear()
-        deliveryJob?.cancel(); deliveryQueue.clear(); delivery.clear(); sitePause = 0; doubtful = null; categories = emptyList(); dirs = null; currencies = emptyList()
+        products.reset(); known.clear(); names.clear(); details.clear(); reports.clear(); deniedReports.clear(); reportAt.clear(); downloads.clear(); path.clear()
+        agreed = emptyList(); cart.clear(); cartLoaded = false; cartLoading = false; others = emptyList(); cartMissing.clear(); unsure.clear()
+        deliveryJob?.cancel(); deliveryQueue.clear(); delivery.clear(); sitePause = 0; doubtful = null
+        categories = emptyList(); categoriesLoading = false; currencies = emptyList()
+        dirsJob?.cancel(); dirs = null; dirsLoading = false
+        exportJob?.cancel(); exportNumber++; exporting = null; readyFile = null
         search = ""; shownSearch = ""; cardForeign.clear()
     }
 
@@ -439,6 +473,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     fun siteClosed(journal: Boolean) {
         // Сторінка сайту записує свій список поверх кошика не одразу, а за кілька секунд. Тому звіряємо кошик двічі.
         othersUntil = System.currentTimeMillis() + 60_000
+        dirsAt = 0
         loadCart()
         viewModelScope.launch { delay(6_000); loadCart() }
         if (!journal) return
@@ -525,14 +560,14 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
      */
     private suspend fun refreshOrder(id: String, since: LocalDate? = null): Boolean {
         val added = known[id]?.added?.take(10)?.let { runCatching { LocalDate.parse(it) }.getOrNull() }
-        val from = added ?: since?.minusDays(1) ?: LocalDate.now().minusDays(90)
-        val page = if (fromSite) siteOrders(null, Period(from, LocalDate.now()), 0, id) else try {
-            api.orders(null, from.format(apiDate), LocalDate.now().format(apiDate), PAGE, 0, id)
+        val from = added ?: since?.minusDays(1) ?: Kyiv.today().minusDays(90)
+        val page = if (fromSite) siteOrders(null, Period(from, Kyiv.today()), 0, id) else try {
+            api.orders(null, from.format(apiDate), Kyiv.today().format(apiDate), PAGE, 0, id)
         } catch (e: ApiException) {
             if (e.code != NO_RIGHTS) throw e
             ordersDenied = true
             if (!siteOn) throw e
-            siteOrders(null, Period(from, LocalDate.now()), 0, id)
+            siteOrders(null, Period(from, Kyiv.today()), 0, id)
         }
         known[id] = page?.list?.firstOrNull { it.id == id } ?: return false
         return true
@@ -606,7 +641,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
      * Дію не повторюємо. Чим би вона не скінчилася, показуємо справжній стан замовлення.
      */
     private fun change(o: Order, how: Finish? = null, act: suspend () -> Unit) = action {
-        how?.expired(LocalDateTime.now())?.let { message = it; return@action }
+        how?.expired(Kyiv.now())?.let { message = it; return@action }
         if (!refreshOrder(o.id)) { message = "Не вдалося перечитати замовлення ${o.id}, тому нічого не зроблено. Спробуйте ще раз."; return@action }
         if (known[o.id]?.same(o) != true) {
             message = "Замовлення ${o.id} змінилося, поки було відкрите. Перевірте його й повторіть."
@@ -663,12 +698,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         val q = shownSearch
         val category = path.lastOrNull()?.productsId ?: ROOT_CATEGORY
         f.job = viewModelScope.launch {
-            val page = attempt({ f.error = it }) {
-                if (CODE.matches(q)) {
-                    try { ProductPage(listOf(api.productByCode(q.uppercase())), 1) }
-                    catch (e: ApiException) { if (e.code in NOT_FOUND) ProductPage(emptyList(), 0) else throw e }
-                } else api.products(category, q, PAGE, f.offset)
-            }
+            val page = attempt({ f.error = it }) { findProducts(category, q, f.offset) }
             if (page != null) {
                 f.offset += page.list.size
                 f.total = if (page.list.isEmpty()) f.offset else page.total
@@ -679,6 +709,29 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             }
             f.loading = false
         }
+    }
+
+    /** Список на екрані знайдено за окремими словами, а не за цілою фразою: наступні сторінки просимо так само. */
+    private var byWords = false
+
+    /**
+     * Фразу Brain шукає цілою, тож «монітор samsung 27» нічого не дав би. Тому кілька слів шукаємо окремо, а якщо так нічого немає
+     * або Brain такого запиту не приймає, то фразою.
+     */
+    private suspend fun findProducts(category: String, q: String, offset: Int): ProductPage {
+        if (offset == 0) {
+            // Артикул виробника буває схожий на код Brain. Не знайшли за кодом — шукаємо як звичайний текст.
+            if (CODE.matches(q)) try { return ProductPage(listOf(api.productByCode(q.uppercase())), 1) }
+            catch (e: ApiException) { if (e.code !in NOT_FOUND) throw e }
+            byWords = searchWords(q).size > 1
+        }
+        if (byWords) {
+            val page = try { api.products(category, q, PAGE, offset, words = true) }
+            catch (e: ApiException) { if (offset > 0 || e.code in NOT_ABOUT_ITEM) throw e else null }
+            if (page != null && (offset > 0 || page.list.isNotEmpty())) return page
+            byWords = false
+        }
+        return api.products(category, q, PAGE, offset)
     }
 
     private fun rememberNames(list: List<Product>) {
@@ -703,26 +756,27 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         if (cartLoading || login == null) return
         cartLoading = true; cartError = null
         viewModelScope.launch {
-            attempt({ cartError = it }) { cartLock.withLock { tell(syncCart()) } }
+            attempt({ cartError = it }) {
+                cartLock.withLock {
+                    tell(syncCart())
+                    // Користувач тепер бачить, що непідтверджене додавання вдалося, тож наступне — уже не повтор.
+                    unsure.keys.removeAll { landed(it) != null }
+                }
+            }
             cartLoading = false
             loadDelivery(cart.map { it.productId })
             resolveNames(cart.map { it.productId } + cartMissing.map { it.id })
         }
     }
 
-    private fun saveOrdered(items: Map<String, Long>) {
-        if (ordered == items) return
-        ordered = items; store.put("ordered", Ordered.write(items))
-    }
+    private fun saveOrdered(items: Map<String, Long>) { ordered = items; store.put("ordered", Ordered.write(items)) }
 
-    private fun saveOwn(items: List<OwnItem>) {
-        if (own == items) return
-        own = items; store.put("cart", OwnCart.write(items))
-    }
+    private fun saveOwn(items: List<OwnItem>) { own = items; store.put("cart", OwnCart.write(items)) }
 
     /**
      * Читає кошик Brain і повертає в нього наші товари, які звідти зникли. Викликати лише під cartLock, щоб не повернути
-     * товар, який саме видаляють. written: товари, які додаток щойно записав. Результат: що довелося повернути.
+     * товар, який саме видаляють. written: товари, які додаток щойно записав. Результат: що довелося повернути. Коли Brain цього
+     * не підтвердив, там є й товари, яких у кошику ще не видно.
      */
     private suspend fun syncCart(written: Set<String> = emptySet()): List<OwnItem> {
         val user = login
@@ -735,63 +789,154 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         val ids = lost.mapTo(HashSet()) { it.id }
         // Позначаємо ще до запиту: якщо зв'язок обірветься, товар уже може бути в кошику, а користувач про це не знатиме.
         saveOwn(own.map { if (it.id in ids) it.copy(back = true) else it })
-        putBack(lost)
-        val again = api.cart()
+        val sure = putBack(lost)
+        var again = api.cart()
+        // Brain міг ще не закінчити, тому, не побачивши товарів, дивимося вдруге.
+        if (!sure && OwnCart.missing(lost, again).isNotEmpty()) { delay(2_000); again = api.cart() }
         if (login != user) return emptyList()
         val refused = OwnCart.missing(lost, again)
-        saveOwn(OwnCart.matched(own, again, ids).map { o -> if (refused.any { it.id == o.id }) o.copy(ask = true, back = false) else o })
+        // Якщо Brain не відмовив, а промовчав, зараз чи минулого разу, товар іще може з'явитися, і тоді користувач має знати,
+        // що його повернув додаток.
+        saveOwn(OwnCart.matched(own, again, ids).map { o ->
+            refused.firstOrNull { it.id == o.id }?.let { o.copy(ask = true, back = !sure || it.back) } ?: o
+        })
+        if (!sure) refused.forEach { if (unsure[it.id]?.add != true) unsure[it.id] = Late(it.quantity, ours = true, add = false) }
         showCart(again)
-        return lost - refused.toSet()
+        return if (sure) lost - refused.toSet() else lost
     }
 
     private fun showCart(fresh: List<CartItem>) {
         cart.clear(); cart.addAll(fresh); cartLoaded = true
+        adoptLate()
         val gone = OwnCart.missing(own + others.filter { o -> own.none { it.id == o.id } }, fresh)
         if (System.currentTimeMillis() > othersUntil) others = others.filter { it in gone }
-        // Ті, що без ask, зараз повернемо самі.
-        cartMissing.clear(); cartMissing.addAll(gone.filter { it.ask })
+        // Ті, що без ask, зараз повернемо самі, а про прибрані користувачем питати нічого.
+        cartMissing.clear(); cartMissing.addAll(gone.filter { it.ask && !it.drop })
     }
 
-    private suspend fun putBack(items: List<OwnItem>) {
+    /** Повертає false, якщо Brain не відповів, чи прийняв товари. Тоді це видно лише в самому кошику. */
+    private suspend fun putBack(items: List<OwnItem>): Boolean {
         val user = login
-        try {
-            api.setCart(items)
+        return try {
+            api.setCart(items); true
+        } catch (e: UnknownOutcomeException) {
+            false
         } catch (e: ApiException) {
             if (e.code <= 0 || e.code in NOT_ABOUT_ITEM) throw e
             // Через один відхилений товар Brain міг не прийняти весь перелік.
-            if (items.size > 1) items.forEach { if (login == user) putBack(listOf(it)) }
+            if (items.size == 1) e.surelyNotDone() else items.map { login != user || putBack(listOf(it)) }.all { it }
         }
     }
 
     private fun tell(restored: List<OwnItem>) {
-        if (restored.isEmpty()) return
-        message = "Повернуто в кошик: ${titles(restored)}. Якщо ви це вже замовили на сайті чи з іншого телефона, приберіть."
+        val back = restored.filter { o -> cart.any { it.productId == o.id } }
+        if (back.isNotEmpty()) message = "Повернуто в кошик: ${titles(back)}. Якщо ви це вже замовили на сайті чи з іншого телефона, приберіть."
     }
 
     private fun titles(items: List<OwnItem>) = items.joinToString(limit = 3, truncated = "ще ${items.size - 3}") { i ->
         names[i.id]?.name ?: cart.firstOrNull { it.productId == i.id }?.code ?: i.id
     }
 
+    /**
+     * Змінює кошик. Якщо Brain зміни не підтвердив, дивиться в самому кошику, чи вона там є (done). Повертає false, коли її немає
+     * або невідомо: користувачеві про це вже сказано. before: що вважати своїм, якщо в кошику зміни не видно. undo: повернути все,
+     * як було, бо Brain її точно не виконав і вже не виконає.
+     */
+    private suspend fun changeCart(before: List<OwnItem>, undo: () -> Unit, done: (List<CartItem>) -> Boolean, change: suspend () -> Unit): Boolean {
+        val user = login
+        val failure = try { change(); return true } catch (e: CancellationException) { throw e } catch (e: Exception) {
+            if (e.surelyNotDone()) { undo(); throw e }
+            e
+        }
+        var now: List<CartItem>? = null
+        // Brain міг ще не закінчити, тому, не побачивши зміни, дивимося вдруге.
+        for (pause in listOf(0L, 2_000L)) {
+            delay(pause)
+            now = try { api.cart(quick = true) } catch (e: CancellationException) { throw e } catch (e: Exception) { null }
+            if (now?.let(done) == true) break
+        }
+        if (login != user) return false
+        // Про збій на своєму сервері Brain каже прямо, і тоді повторювати марно.
+        val told = (failure as? ApiException)?.userText()?.removeSuffix(".")
+        if (now == null) message = "${told ?: "Brain не підтвердив зміну"}. Перечитати кошик теж не вдалося: оновіть його, перш ніж повторювати."
+        if (now == null || done(now)) return now != null
+        saveOwn(before); showCart(now)
+        message = if (told != null) "$told. Кошик не змінився." else "Brain не підтвердив зміну, і в кошику її немає. Спробуйте ще раз."
+        return false
+    }
+
+    private fun List<CartItem>.count(id: String) = firstOrNull { it.productId == id }?.quantity ?: 0
+
+    /**
+     * Запис у кошик, якого Brain не підтвердив, але ще може виконати: скільки мало стати й чи товар наш, а не із сайту.
+     *
+     * add: це додавання, і якщо користувач його повторить, а товар уже в кошику, удруге не додаємо.
+     * back: цього товару чи такої кількості в кошику вже не мало б бути, тож, коли вони з'являться, кажемо, що це зробив додаток.
+     */
+    private class Late(val quantity: Int, val ours: Boolean, var add: Boolean) {
+        var back = !add
+        val until = System.currentTimeMillis() + 10 * 60_000L
+        /** Відтоді Brain підтвердив новіший запис цього самого товару. */
+        fun outdated() { add = false; back = true }
+    }
+
+    private val unsure = HashMap<String, Late>()
+
+    /** Чи Brain таки виконав непідтверджений запис: у кошику саме стільки, скільки мало стати, а певнішого знання про товар немає. */
+    private fun landed(id: String) = unsure[id]?.takeIf { late -> cart.count(id) == late.quantity && own.none { it.id == id && !it.ask } }
+
+    /**
+     * Кошик щойно перечитано. Товар, який поклав туди непідтверджений запис, наш, але повертаємо його лише з дозволу: такий самий
+     * могли тим часом додати на сайті. Чого за 10 хвилин не з'явилося, того Brain уже не виконає.
+     */
+    private fun adoptLate() = unsure.keys.toList().forEach { id ->
+        val late = unsure.getValue(id)
+        if (landed(id) != null) {
+            if (late.ours && own.none { it.id == id }) saveOwn(own + ownItem(id, late.quantity).copy(ask = true, back = late.back))
+            if (!late.add) unsure -= id
+        } else if (System.currentTimeMillis() > late.until) unsure -= id
+    }
+
+    /** Товар справді в кошику, і поклали його ми. */
+    private fun remember(item: OwnItem) = saveOwn(own.filter { it.id != item.id } + item)
+
     /** Записує кількість. Про свій товар пам'ятаємо ще до запиту: відповідь може загубитися, хоча Brain зміну виконав. */
-    private suspend fun writeCart(id: String, quantity: Int, comment: String) {
+    private suspend fun writeCart(item: OwnItem, add: Boolean): Boolean {
         val before = own
-        val mine = before.firstOrNull { it.id == id }
+        val was = cart.count(item.id)
         // Товар, який потрапив у кошик без нас, своїм не вважаємо: після замовлення на сайті додаток повернув би його.
-        val ours = mine != null || cart.none { it.productId == id }
-        val item = OwnItem(id, quantity, comment, back = mine?.back == true)
-        if (ours) saveOwn(own.filter { it.id != id } + item.copy(ask = true))
-        try { api.setCart(listOf(item)) } catch (e: Exception) { if (e.surelyNotDone()) saveOwn(before); throw e }
-        if (ours) { saveOwn(own.map { if (it.id == id) item else it }); saveOrdered(ordered - id) }
+        val ours = before.any { it.id == item.id } || cart.none { it.productId == item.id }
+        if (ours) remember(item.copy(ask = true))
+        // Користувач сам додає цей товар, тож питати, чи його повернути, вже нічого.
+        cartMissing.removeAll { it.id == item.id }
+        // Інша кількість, ніж була, — теж виконана зміна: Brain міг узяти менше, ніж просили.
+        val done = changeCart(before, { saveOwn(before) }, { c -> c.count(item.id).let { it == item.quantity || it != was } }) { api.setCart(listOf(item)) }
+        if (done) { unsure[item.id]?.outdated(); if (ours) remember(item) } else {
+            // Brain іще може виконати зміну. Без цих позначок ми б тоді вирішили, що нову кількість записав сайт, і забули про товар.
+            saveOwn(own.map { if (it.id == item.id) it.copy(ask = true) else it })
+            unsure[item.id] = Late(item.quantity, ours, add)
+        }
+        return done
+    }
+
+    /** Наш товар id з новою кількістю. Повернутим додатком лишається тільки те, що справді лежить у кошику. */
+    private fun ownItem(id: String, quantity: Int): OwnItem {
+        val row = cart.firstOrNull { it.productId == id }
+        return OwnItem(id, quantity, row?.comment.orEmpty(), back = row != null && own.any { it.id == id && it.back })
     }
 
     /** Користувач побачив, що додаток повернув ці товари, і хоче їх залишити. */
     fun keepReturned() {
         val ids = returned.mapTo(HashSet()) { it.id }
-        saveOwn(own.map { if (it.id in ids) it.copy(back = false) else it })
+        saveOwn(own.map { if (it.id in ids) it.copy(back = false, drop = false) else it })
     }
 
     /** Користувач справді хоче замовити ці товари ще раз. */
-    fun keepRepeated() = saveOrdered(ordered - repeated.mapTo(HashSet()) { it.productId })
+    fun keepRepeated() {
+        val ids = repeated.mapTo(HashSet()) { it.productId }
+        saveOwn(own.map { if (it.id in ids) it.copy(drop = false) else it })
+        saveOrdered(ordered - ids)
+    }
 
     // Термін доставки. Його дає лише сайт і по одному товару за запит, тому читаємо тільки для відкритого товару й кошика.
 
@@ -868,9 +1013,18 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         cartLock.withLock {
             // API задає кількість абсолютно, тому спершу читаємо поточний стан.
             val restored = syncCart()
+            val late = landed(p.id)?.takeIf { it.add }
+            if (late != null) {
+                unsure -= p.id
+                if (late.ours) { remember(ownItem(p.id, late.quantity)); saveOrdered(ordered - p.id) }
+                message = "Попереднє додавання Brain таки виконав: у кошику ${late.quantity} шт. Удруге не додано."
+                return@action
+            }
             val current = cart.firstOrNull { it.productId == p.id }
             val foreign = current != null && own.none { it.id == p.id }
-            writeCart(p.id, (current?.quantity ?: 0) + quantity, current?.comment.orEmpty())
+            if (!writeCart(ownItem(p.id, (current?.quantity ?: 0) + quantity), add = true)) return@action
+            // Користувач додав товар свідомо, хай навіть його вже замовляли. А чужий міг підкласти сайт, тож про нього попереджаємо й далі.
+            if (!foreign) saveOrdered(ordered - p.id)
             val more = attempt({ message = "Brain прийняв товар, але оновити кошик не вдалося. $it" }) { syncCart(setOf(p.id)) } ?: return@action
             // Про успіх кажемо лише тоді, коли товар справді видно в кошику Brain.
             val now = cart.firstOrNull { it.productId == p.id }?.quantity ?: 0
@@ -880,7 +1034,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                 current == null -> "Додано в кошик: $now шт."
                 else -> "У кошику тепер $now шт."
             } + (if (d == Delivery.Failed && now > 0) " Наявність перевірити не вдалося." else "") +
-                if (restored.isNotEmpty() || more.isNotEmpty()) " Ще додаток повернув товари, які звідти зникли. Перевірте кошик." else ""
+                if (restored.isNotEmpty() || more.isNotEmpty()) " Ще додаток повертав товари, які звідти зникли. Перевірте кошик." else ""
         }
         loadDelivery(listOf(p.id))
     }
@@ -895,7 +1049,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                     message = "Цього товару вже немає в кошику Brain. Можливо, його замовлено: перевірте список замовлень."
                     return@action
                 }
-                writeCart(item.productId, quantity, item.comment)
+                if (!writeCart(ownItem(item.productId, quantity), add = false)) return@action
                 tell(restored + syncCart(setOf(item.productId)))
             }
         }
@@ -904,50 +1058,87 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     fun removeFromCart(items: List<CartItem>) = action {
         cartLock.withLock {
             val ids = items.map { it.productId }
-            // Спершу забуваємо самі, щоб товар не повернувся, навіть якщо зв'язок обірветься посередині.
-            saveOwn(own.filter { it.id !in ids }); others = others.filter { it.id !in ids }
-            api.removeFromCart(ids)
+            // Самі цих товарів уже не повертаємо, навіть якщо зв'язок обірветься посередині: користувач їх не хоче. А позначки про них
+            // забуваємо, лише коли їх справді прибрано: інакше товар лишився б у кошику без застереження, що його, мабуть, уже замовлено.
+            val kept = own.map { if (it.id in ids) it.copy(ask = true) else it }
+            val before = kept.map { if (it.id in ids) it.copy(drop = true) else it }
+            val watched = others
+            saveOwn(before); others = others.filter { it.id !in ids }
+            if (!changeCart(before, { saveOwn(kept); others = watched }, { c -> c.none { it.productId in ids } }) { api.removeFromCart(ids) }) return@action
+            saveOwn(own.filter { it.id !in ids }); ids.forEach { unsure[it]?.back = true }
             tell(syncCart())
         }
     }
 
     fun clearCart() = action {
-        cartLock.withLock { saveOwn(emptyList()); others = emptyList(); cartMissing.clear(); api.clearCart(); syncCart() }
+        cartLock.withLock {
+            val kept = own.map { it.copy(ask = true) }
+            // Товари, про які ще питаємо, лишаються, доки кошик справді не очищено.
+            val before = kept.map { o -> if (cart.any { it.productId == o.id }) o.copy(drop = true) else o }
+            val watched = others
+            saveOwn(before); others = OwnCart.missing(others, cart)
+            if (!changeCart(before, { saveOwn(kept); others = watched }, { it.isEmpty() }) { api.clearCart() }) return@action
+            saveOwn(emptyList()); others = emptyList(); unsure.values.forEach { it.back = true }
+            syncCart()
+        }
     }
 
     /** Користувач вирішив, що робити з товарами, яких немає в кошику Brain. */
     fun resolveMissing(putBack: Boolean) = action {
         // Рішення стосується лише того, що користувач бачив, а не всього, що могло зникнути, поки він думав.
-        val shown = cartMissing.toList()
-        val ids = shown.mapTo(HashSet()) { it.id }
+        val seen = cartMissing.toList()
         cartLock.withLock {
-            saveOwn(own.filter { it.id !in ids } + if (putBack) shown.map { it.copy(ask = false) } else emptyList())
+            // Поки ми чекали, товар міг з'явитися в кошику. Тоді забувати його не можна: користувач має знати, що він там.
+            val shown = if (putBack) seen else seen.filter { o -> cart.none { it.productId == o.id } }
+            val ids = shown.mapTo(HashSet()) { it.id }
             others = others.filter { it.id !in ids }
-            if (!putBack) { cartMissing.removeAll { it.id in ids }; return@withLock }
+            if (!putBack) {
+                // Остаточно забудемо, коли перечитаємо кошик: Brain міг аж тепер виконати запис, на який не відповів.
+                saveOwn(own.map { if (it.id in ids) it.copy(drop = true) else it }); ids.forEach { unsure[it]?.back = true }
+                cartMissing.removeAll { it.id in ids }
+                return@withLock
+            }
+            saveOwn(own.filter { it.id !in ids } + shown.map { it.copy(ask = false) })
             syncCart()
             // Про ці товари користувач щойно вирішив, тож удруге не питаємо.
             saveOwn(own.map { if (it.id in ids) it.copy(back = false) else it })
-            val refused = shown.filter { o -> cart.none { it.productId == o.id } }
-            message = if (refused.isEmpty()) "Товари повернуто в кошик." else "Brain не прийняв у кошик: ${titles(refused)}."
+            val (refused, inCart) = shown.partition { o -> cart.none { it.productId == o.id } }
+            saveOrdered(ordered - inCart.map { it.id }); inCart.forEach { unsure[it.id]?.outdated() }
+            message = if (refused.isEmpty()) "Товари повернуто в кошик." else "Цих товарів досі немає в кошику: ${titles(refused)}."
         }
         loadDelivery(cart.map { it.productId })
     }
 
-    fun loadDirs() {
-        if (dirs != null) return
-        dirsError = null
-        viewModelScope.launch {
-            attempt({ dirsError = it }) { Directories(api.targets(), api.addresses(), api.contacts()) }?.let { dirs = it }
+    /**
+     * Адресу чи спосіб доставки могли додати на сайті, тому списки, старші за maxAge, перечитуємо. Доки це триває або якщо не вдалося,
+     * лишаються попередні.
+     */
+    fun loadDirs(maxAge: Long = 10 * 60_000L) {
+        val fresh = dirs?.targets?.isNotEmpty() == true && System.currentTimeMillis() - dirsAt < maxAge
+        if (fresh || dirsLoading || login == null) return
+        dirsLoading = true; dirsError = null
+        dirsJob = viewModelScope.launch {
+            val found = attempt({ dirsError = it }) { Directories(api.targets(), api.addresses(), api.contacts()) }
+            // Порожній перелік способів доставки — збій: наявний кращий.
+            if (found != null && (dirs == null || found.targets.isNotEmpty())) { dirs = found; dirsAt = System.currentTimeMillis() }
+            dirsLoading = false
         }
     }
 
-    fun openCheckout() { agreed = cart.toList(); open(Screen.Checkout) }
+    /** Заповнене раніше, а якщо його немає чи воно застаріло, то вибране в останньому замовленні. */
+    private fun savedForm() = CheckoutForm.read(store.get("form"), System.currentTimeMillis())
+        ?: CheckoutForm(store.get("currency") ?: "UAH", store.get("target"), store.get("address"), store.get("contact"))
+
+    /** Зберігаємо кожну зміну: Android може закрити додаток, поки користувач шукає щось в іншому. */
+    fun editForm(change: CheckoutForm.() -> CheckoutForm) { form = form.change(); store.put("form", form.write(System.currentTimeMillis())) }
+
+    fun openCheckout() { agreed = cart.toList(); form = savedForm(); open(Screen.Checkout) }
 
     /** Сторінка сайту може змінити кошик, тож після входу повертаємося в кошик, де видно товари, а не в оформлення. */
     fun signInFromCheckout() { back(); open(Screen.Site(journal = false)) }
 
     fun checkout(currency: String, target: Target, address: Address?, contact: Contact?, comment: String, how: Finish) = action {
-        how.expired(LocalDateTime.now())?.let { message = it; return@action }
+        how.expired(Kyiv.now())?.let { message = it; return@action }
         val warned = returned.mapTo(HashSet()) { it.id }
         val leave = { if (stack.lastOrNull() == Screen.Checkout) back() }
         var sent = emptyList<CartItem>()
@@ -956,7 +1147,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             // Товари могли зникнути тому, що їх щойно замовили з іншого телефона. Друге таке замовлення лише з нової згоди.
             val restored = syncCart() + returned.filter { it.id !in warned }
             if (restored.isNotEmpty()) {
-                message = "Ці товари зникли з кошика, і додаток їх повернув: ${titles(restored.distinctBy { it.id })}. Якщо ви їх ще не замовили, оформте ще раз."
+                message = "Ці товари зникали з кошика, і додаток їх повертав: ${titles(restored.distinctBy { it.id })}. Якщо ви їх ще не замовили, оформте ще раз."
                 leave(); return@action
             }
             // Сайт міг змінити кошик, а Brain ціни, поки користувач заповнював замовлення.
@@ -971,7 +1162,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             sent = cart.toList(); mine = before.filter { o -> sent.any { it.productId == o.id } }
             own = before.map { it.copy(ask = true) }
             ordered = ordered + sent.associate { it.productId to System.currentTimeMillis() }
-            withContext(Dispatchers.IO) { store.putNow("cart" to OwnCart.write(own), "ordered" to Ordered.write(ordered), "unfinished" to if (how == Finish.Draft) null else how.lost) }
+            withContext(Dispatchers.IO) { store.putNow("cart" to OwnCart.write(own), "ordered" to Ordered.write(ordered), "unfinished" to how.lost) }
             try { api.putOrder(currency, target.id, address?.id, contact?.id, comment) }
             catch (e: CancellationException) { throw e } catch (e: Exception) {
                 store.put("unfinished", null)
@@ -982,15 +1173,16 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                 warn(how.lost); showOrders(); orders.feed.reset(); ordersChanged(quiet = true)
                 return@action
             }
-            // Замовлено все, що було в кошику. Решта, про яку ще питаємо, лишається.
-            .also { saveOwn(OwnCart.missing(before, cart)); others = OwnCart.missing(others, cart) }
+            // Замовлено все, що було в кошику. Решта, про яку ще питаємо, лишається. Сам cart тут уже може бути порожнім:
+            // поки чекали на відповідь, Brain міг попросити ввійти ще раз, і тоді замовлене повернулося б у кошик.
+            .also { saveOwn(OwnCart.missing(before, sent)); others = OwnCart.missing(others, sent) }
         }
         store.put("currency", currency); store.put("target", target.id)
-        store.put("address", address?.id); store.put("contact", contact?.id)
+        store.put("address", address?.id); store.put("contact", contact?.id); store.put("form", null)
         val number = id.ifBlank { "(номер невідомий)" }
         message = if (how == Finish.Draft) "Замовлення $number збережено чернеткою" else how.started(number)
-        if (how != Finish.Draft) withContext(Dispatchers.IO) { store.putNow("unfinished" to how.interrupted(number)) }
-        showOrders(); form = CheckoutForm(store)
+        withContext(Dispatchers.IO) { store.putNow("unfinished" to if (how == Finish.Draft) null else how.interrupted(number)) }
+        showOrders(); form = savedForm()
         attempt({}) { cartLock.withLock { syncCart() } }
         if (id.isNotBlank()) {
             attempt({}) { refreshOrder(id) }
@@ -1143,7 +1335,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         val m = HOME_FILE.matchEntire(f.name) ?: return@mapNotNull null
         val p = runCatching { Period(LocalDate.parse(m.groupValues[1], apiDate), LocalDate.parse(m.groupValues[2], apiDate)) }.getOrNull()
         // Період із майбутнім кінцем могли вибрати в самому звіті: він довго здавався б найновішим.
-        p?.takeIf { it.days == HOME_DAYS && !it.to.isAfter(LocalDate.now()) }?.let { it to f.lastModified() }
+        p?.takeIf { it.days == HOME_DAYS && !it.to.isAfter(Kyiv.today()) }?.let { it to f.lastModified() }
     }.maxWithOrNull(compareBy({ it.first.to }, { it.second }))
 
     /** Відкриває картку клієнта з головного екрана без нового запиту. Якщо там ще вчорашня, «Оновити» візьме вже сьогоднішню. */
@@ -1220,10 +1412,11 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     /** Великий файл Brain готує до трьох хвилин, тому кошик і замовлення тим часом працюють. */
-    fun exportXls(type: ReportType, onReady: (File) -> Unit) {
+    fun exportXls(type: ReportType) {
         if (exporting != null) return
         val p = report(type).run { period = period.current(); period }
         exporting = type
+        val number = ++exportNumber
         exportJob = viewModelScope.launch {
             try {
                 attempt({ message = it }) {
@@ -1238,9 +1431,9 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                         }
                         withContext(Dispatchers.IO) { f.writeBytes(bytes) }
                     }
-                    onReady(f)
+                    readyFile = f
                 }
-            } finally { exporting = null }
+            } finally { if (number == exportNumber) exporting = null }
         }
     }
 
@@ -1307,9 +1500,11 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         const val ORDER_ON_SITE = "Щоб відкрити замовлення, увійдіть на сайт Brain: «Обліковий запис» → «Увійти на сайт»."
         const val EXCEL_ON_SITE = "Файл Excel цього звіту Brain через API не дає. Його можна завантажити на сайті Brain: розділ «Звіти», значок Excel біля звіту."
         const val ROOT_CATEGORY = "1" // батько всіх категорій верхнього рівня
+        /** Що лишається, коли того самого користувача просимо ввійти ще раз. */
+        val UNFINISHED = setOf("cart", "ordered", "cartUser", "unfinished", "form", "currency", "target", "address", "contact")
         val CODE = Regex("(?i)[A-Z]{1,2}\\d{6,8}")
         val NOT_FOUND = setOf(23, 32, 53)
-        /** Помилки сеансу, входу й частоти запитів: товар у кошику тут ні до чого. */
+        /** Помилки сеансу, входу й частоти запитів: товар у кошику чи вигляд пошукового запиту тут ні до чого. */
         val NOT_ABOUT_ITEM = setOf(3, 4, 5, 6, 7, 58, 115)
     }
 }

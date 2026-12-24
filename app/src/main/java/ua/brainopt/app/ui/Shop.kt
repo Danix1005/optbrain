@@ -25,7 +25,6 @@ import androidx.lifecycle.compose.LifecycleResumeEffect
 import coil.compose.AsyncImage
 import com.composables.icons.lucide.*
 import ua.brainopt.app.*
-import java.time.LocalDate
 import java.time.format.DateTimeFormatter
 
 @Composable
@@ -377,8 +376,9 @@ private fun <T> Picker(label: String, value: String, options: List<T>, title: (T
 
 @Composable
 fun CheckoutScreen(vm: MainViewModel) {
+    // Адресу могли щойно додати на сайті в браузері.
+    LifecycleResumeEffect(Unit) { vm.loadDirs(60_000); onPauseOrDispose { } }
     LaunchedEffect(Unit) {
-        vm.loadDirs()
         // Підказка внизу залежить від того, чи дає Brain список замовлень, а вкладку «Замовлення» могли ще не відкривати.
         if (!vm.orders.feed.loaded && !vm.orders.feed.loading && !vm.ordersDenied) vm.loadOrders(vm.orders, true)
     }
@@ -393,7 +393,7 @@ fun CheckoutScreen(vm: MainViewModel) {
     // Щоразу починаємо з чернетки: забронювати чи відвантажити можна, лише вибравши це саме для цього замовлення.
     var chosen by remember { mutableStateOf(CheckoutAction.Draft) }
     val action = if (vm.ordersDenied && !vm.siteOn) CheckoutAction.Draft else chosen
-    var reserveDate by remember { mutableStateOf(LocalDate.now().plusDays(1)) }
+    var reserveDate by remember { mutableStateOf(Kyiv.today().plusDays(1)) }
     var picking by remember { mutableStateOf(false) }
     val ship = rememberShipForm(false)
     val total = vm.agreed.sumOf { (if (currency == "UAH") it.priceUah else it.price) * it.quantity.toBigDecimal() }
@@ -405,23 +405,23 @@ fun CheckoutScreen(vm: MainViewModel) {
     }) { pad ->
         Column(Modifier.padding(pad).fillMaxSize().verticalScroll(rememberScrollState()).padding(16.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp)) {
-            if (dirs == null) {
-                val error = vm.dirsError
-                if (error != null) Notice("Не вдалося завантажити способи доставки", error, "Повторити", Lucide.TriangleAlert, vm::loadDirs) else Loading()
+            if (dirs?.targets.isNullOrEmpty()) {
+                if (vm.dirsLoading || dirs == null && vm.dirsError == null) Loading()
+                else Notice("Не вдалося завантажити способи доставки", vm.dirsError ?: "Brain повернув порожній перелік.", "Повторити", Lucide.TriangleAlert) { vm.loadDirs() }
             } else {
                 Muted("Валюта замовлення")
                 SingleChoiceSegmentedButtonRow(Modifier.fillMaxWidth()) {
                     listOf("UAH" to "Гривня", "USD" to "Долар").forEachIndexed { i, (c, t) ->
-                        SegmentedButton(currency == c, { form.currency = c }, SegmentedButtonDefaults.itemShape(i, 2)) { Text(t) }
+                        SegmentedButton(currency == c, { vm.editForm { copy(currency = c) } }, SegmentedButtonDefaults.itemShape(i, 2)) { Text(t) }
                     }
                 }
                 Picker("Пункт видачі або служба доставки", target?.name ?: "Оберіть", dirs.targets, { it.name },
-                    { listOf(it.region, it.type).filter(String::isNotBlank).joinToString(" · ") }) { form.target = it.id }
+                    { listOf(it.region, it.type).filter(String::isNotBlank).joinToString(" · ") }) { vm.editForm { copy(target = it.id) } }
                 if (addresses.isNotEmpty()) Picker("Адреса доставки", address?.let { "${it.name}: ${it.address}" } ?: "Не вказано",
-                    listOf<Address?>(null) + addresses, { it?.name ?: "Не вказувати" }, { it?.address.orEmpty() }) { form.address = it?.id }
+                    listOf<Address?>(null) + addresses, { it?.name ?: "Не вказувати" }, { it?.address.orEmpty() }) { vm.editForm { copy(address = it?.id) } }
                 if (dirs.contacts.isNotEmpty()) Picker("Контактна особа", contact?.name ?: "Не вказано",
-                    listOf<Contact?>(null) + dirs.contacts, { it?.name ?: "Не вказувати" }, { it?.position.orEmpty() }) { form.contact = it?.id }
-                OutlinedTextField(form.comment, { form.comment = it }, Modifier.fillMaxWidth(), label = { Text("Коментар") }, minLines = 2,
+                    listOf<Contact?>(null) + dirs.contacts, { it?.name ?: "Не вказувати" }, { it?.position.orEmpty() }) { vm.editForm { copy(contact = it?.id) } }
+                OutlinedTextField(form.comment, { vm.editForm { copy(comment = it) } }, Modifier.fillMaxWidth(), label = { Text("Коментар") }, minLines = 2,
                     shape = MaterialTheme.shapes.medium, colors = fieldColors())
                 Muted("Що зробити із замовленням")
                 FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {

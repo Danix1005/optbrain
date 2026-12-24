@@ -209,7 +209,7 @@ fun PeriodChips(period: Period, presets: List<Long>, maxDays: Long? = null, onCh
 
 @Composable
 fun DateDialog(initial: LocalDate, onDismiss: () -> Unit, onPick: (LocalDate) -> Unit) {
-    val today = LocalDate.now().millis()
+    val today = Kyiv.today().millis()
     val state = rememberDatePickerState(maxOf(initial.millis(), today), selectableDates = object : SelectableDates {
         override fun isSelectableDate(utcTimeMillis: Long) = utcTimeMillis >= today
     })
